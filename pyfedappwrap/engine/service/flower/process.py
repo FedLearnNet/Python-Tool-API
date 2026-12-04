@@ -28,12 +28,15 @@ class FlowerProcessError(RuntimeError):
 
 class FlowerProcessSupervisor:
     """Supervises one subprocess, started by `binary` + `args`. Not reentrant: one instance per
-    process it supervises."""
+    process it supervises. `launcher`, if given, is the command that starts it instead of
+    `binary` (e.g. a Python wrapper module); `binary` then only names it in logs and errors."""
 
     def __init__(self, binary: str, args: Sequence[str], *, cwd: Optional[Path] = None,
-                 extra_env: Optional[Mapping[str, str]] = None, watch_for: Sequence[str] = ()):
+                 extra_env: Optional[Mapping[str, str]] = None, watch_for: Sequence[str] = (),
+                 launcher: Sequence[str] = ()):
         self.binary = binary
         self.args = list(args)
+        self.launcher = list(launcher) or [binary]
         self.cwd = cwd
         self.extra_env = dict(extra_env or {})
         # Markers remembered once any output line contained them - the tail alone may have
@@ -49,12 +52,12 @@ class FlowerProcessSupervisor:
         with self._lock:
             if self._process is not None and self._process.poll() is None:
                 raise FlowerProcessError(f"{self.binary} is already running (pid {self._process.pid})")
-            logging.info("Starting %s %s", self.binary, " ".join(self.args))
+            logging.info("Starting %s %s", " ".join(self.launcher), " ".join(self.args))
             env = {**os.environ, **self.extra_env} if self.extra_env else None
             self._output_tail.clear()
             self._seen.clear()
             self._process = subprocess.Popen(  # noqa: S603 - binary/args are our own config, not user input
-                [self.binary, *self.args],
+                [*self.launcher, *self.args],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,

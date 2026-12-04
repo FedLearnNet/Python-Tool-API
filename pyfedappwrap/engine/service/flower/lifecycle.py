@@ -7,15 +7,19 @@ aggregator, drives `flwr run`/`flwr list` to completion and reports status back 
 A SuperNode has no API to ask "is my current run done", and Learning APIs doesn't end a
 clinic's attempt for it either: like every FL-Net app, the clinic's app ends its own step. The
 platform's aggregator container - and its SuperLink with it - stops once the run is over, so
-the SuperNode runs with a bounded reconnect time: it exits once the SuperLink stayed gone that
-long, and having joined it before, that exit is the end of the run (verified against Flower
-1.44 - see `wait_until_client_done`).
+the SuperNode runs with a bounded reconnect time, and having joined the SuperLink before, losing
+it for good is the end of the run (see `wait_until_client_done`). It loses it either by giving
+up reconnecting after `--max-wait-time`, or at once on a TLS error, which Flower doesn't retry -
+what a proxy in front of a SuperLink that is gone produces (Docker's port publishing does).
+Either way Flower 1.44's SuperNode would then hang instead of exiting, so it runs through
+`supernode_entry`, which ends the process and says how it ended.
 """
 from __future__ import annotations
 
 import logging
 import os
 import socket
+import sys
 import tempfile
 import threading
 import time
@@ -32,6 +36,10 @@ from pyfedappwrap.engine.service.flower.cli import (
 )
 from pyfedappwrap.engine.service.flower.federation_config import ensure_local_federation
 from pyfedappwrap.engine.service.flower.process import FlowerProcessError, FlowerProcessSupervisor
+from pyfedappwrap.engine.service.flower.supernode_entry import (
+    CRASHED_MARKER as SUPERNODE_CRASHED_MARKER,
+    LOST_SUPERLINK_MARKER as SUPERNODE_LOST_SUPERLINK_MARKER,
+)
 from pyfedappwrap.learning.federated.flower_app import FlowerApp
 
 DEFAULT_SUPERLINK_PORT = 8000
@@ -45,6 +53,15 @@ SUPERNODE_RECONNECT_TIMEOUT_SECONDS = 120
 # SuperNode log lines (Flower 1.44): it joined the SuperLink / it stopped trying to reach it.
 SUPERNODE_JOINED_MARKER = "SuperNode ID:"
 SUPERNODE_GAVE_UP_MARKER = "Giving up reconnection"
+# Starts the SuperNode through our wrapper instead of the `flower-supernode` script.
+SUPERNODE_LAUNCHER = (sys.executable, "-m", "pyfedappwrap.engine.service.flower.supernode_entry")
+# Lines after which the SuperNode is done, though it may still be shutting down.
+SUPERNODE_ENDED_MARKERS = (SUPERNODE_GAVE_UP_MARKER, SUPERNODE_LOST_SUPERLINK_MARKER,
+                           SUPERNODE_CRASHED_MARKER)
+# How often `wait_until_client_done` checks the SuperNode, and how long after it ended it may
+# still take to exit by itself before we stop it.
+SUPERNODE_POLL_INTERVAL_SECONDS = 1.0
+SUPERNODE_EXIT_GRACE_SECONDS = 5.0
 
 
 class FlowerRunLifecycle:
@@ -224,22 +241,43 @@ class FlowerRunLifecycle:
             pairs = " ".join(f'{key}="{value}"' for key, value in node_config.items())
             args += ["--node-config", pairs]
         self._supervisor = FlowerProcessSupervisor(
-            "flower-supernode", args,
-            watch_for=(SUPERNODE_JOINED_MARKER, SUPERNODE_GAVE_UP_MARKER))
+            "flower-supernode", args, launcher=SUPERNODE_LAUNCHER,
+            watch_for=(SUPERNODE_JOINED_MARKER, *SUPERNODE_ENDED_MARKERS))
         self._supervisor.start()
 
-    def wait_until_client_done(self) -> Optional[str]:
-        """Blocks until the SuperNode exits. None when it had joined the SuperLink and then gave
-        up reaching it again - the platform's aggregator ended the run and its SuperLink with
-        it; the error otherwise (it never got through, or it crashed). Flower exits 1 either way,
-        so the exit code tells neither apart."""
-        if self._supervisor is None:
+    def wait_until_client_done(
+            self,
+            poll_interval: float = SUPERNODE_POLL_INTERVAL_SECONDS,
+            exit_grace: float = SUPERNODE_EXIT_GRACE_SECONDS,
+    ) -> Optional[str]:
+        """Blocks until the SuperNode is done. None when it had joined the SuperLink and then lost
+        it for good - the platform's aggregator ended the run and its SuperLink with it; the
+        error otherwise (it never got through, or it crashed). Exit codes don't tell these
+        apart reliably, so the markers in its output decide.
+
+        Once it ended, it gets `exit_grace` seconds to exit by itself and is stopped after - a
+        safety net: `supernode_entry` already exits it, but Flower 1.44's own script would hang
+        on its runtime HTTP API's non-daemon thread, which only a signal ends (SIGTERM then exits
+        it cleanly, confirmed with and without TLS)."""
+        supervisor = self._supervisor
+        if supervisor is None:
             return "flower-supernode was never started"
-        exit_code = self._supervisor.wait()
-        if (self._supervisor.has_seen(SUPERNODE_JOINED_MARKER)
-                and self._supervisor.has_seen(SUPERNODE_GAVE_UP_MARKER)):
+        ended_at: Optional[float] = None
+        while supervisor.is_alive():
+            if ended_at is None and any(supervisor.has_seen(marker)
+                                        for marker in SUPERNODE_ENDED_MARKERS):
+                ended_at = time.monotonic()
+            if ended_at is not None and time.monotonic() - ended_at >= exit_grace:
+                logging.info("flower-supernode is done but did not exit; stopping it")
+                supervisor.stop()
+                break
+            time.sleep(poll_interval)
+        exit_code = supervisor.wait()
+        lost_superlink = (supervisor.has_seen(SUPERNODE_GAVE_UP_MARKER)
+                          or supervisor.has_seen(SUPERNODE_LOST_SUPERLINK_MARKER))
+        if supervisor.has_seen(SUPERNODE_JOINED_MARKER) and lost_superlink:
             return None
-        output = self._supervisor.output_tail().strip()
+        output = supervisor.output_tail().strip()
         return (f"flower-supernode exited with code {exit_code} without finishing a run"
                 + (f": {output}" if output else ""))
 

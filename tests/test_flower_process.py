@@ -135,3 +135,14 @@ def test_wait_returns_the_exit_code_and_remembers_watched_markers_past_the_tail(
     assert supervisor.has_seen("SuperNode ID:")
     assert not supervisor.has_seen("Giving up reconnection")
     assert "SuperNode ID" not in supervisor.output_tail()
+
+
+def test_a_launcher_starts_the_process_in_place_of_its_binary():
+    supervisor = FlowerProcessSupervisor(
+        "flower-supernode", ["--flag"], launcher=[sys.executable, "-c", "import sys; print(sys.argv[1:])"])
+
+    supervisor.start()
+
+    assert supervisor.wait() == 0
+    assert supervisor.output_tail() == "['--flag']"
+    assert supervisor.binary == "flower-supernode"

@@ -17,8 +17,9 @@ class FakeSupervisor:
 
     instances: list["FakeSupervisor"] = []
 
-    def __init__(self, binary, args, *, cwd=None, extra_env=None, watch_for=()):
+    def __init__(self, binary, args, *, cwd=None, extra_env=None, watch_for=(), launcher=()):
         self.binary = binary
+        self.launcher = launcher
         self.args = args
         self.cwd = cwd
         self.extra_env = extra_env or {}
@@ -497,36 +498,117 @@ def test_wait_until_listening_gives_up_after_the_timeout(monkeypatch):
             _free_port(), timeout=0.5)
 
 
-def test_a_supernode_that_joined_and_then_lost_the_superlink_finished_its_run():
+def _client(seen=(), alive=True, output=""):
     lc = FlowerRunLifecycle(FlowerApp())
     lc.start_as_client(superlink_address="x:1")
     supervisor = FakeSupervisor.instances[0]
-    assert supervisor.watch_for == (lifecycle_module.SUPERNODE_JOINED_MARKER,
-                                    lifecycle_module.SUPERNODE_GAVE_UP_MARKER)
-    supervisor.seen = {lifecycle_module.SUPERNODE_JOINED_MARKER,
-                       lifecycle_module.SUPERNODE_GAVE_UP_MARKER}
+    supervisor.seen = set(seen)
+    supervisor.alive = alive
+    supervisor.output = output
+    return lc, supervisor
 
-    assert lc.wait_until_client_done() is None
+
+JOINED = lifecycle_module.SUPERNODE_JOINED_MARKER
+GAVE_UP = lifecycle_module.SUPERNODE_GAVE_UP_MARKER
+LOST = lifecycle_module.SUPERNODE_LOST_SUPERLINK_MARKER
+CRASHED = lifecycle_module.SUPERNODE_CRASHED_MARKER
+
+
+def test_the_supernode_runs_through_the_wrapper_that_ends_it():
+    lc, supervisor = _client()
+
+    assert supervisor.binary == "flower-supernode"
+    assert supervisor.launcher[1:] == ("-m", "pyfedappwrap.engine.service.flower.supernode_entry")
+    assert supervisor.watch_for == (JOINED, GAVE_UP, LOST, CRASHED)
+
+
+def test_a_supernode_that_joined_and_then_gave_up_reconnecting_finished_its_run():
+    lc, supervisor = _client(seen={JOINED, GAVE_UP}, alive=False)
+
+    assert lc.wait_until_client_done(poll_interval=0, exit_grace=0) is None
+    assert not supervisor.stopped
+
+
+def test_a_supernode_that_joined_and_then_lost_the_superlink_at_once_finished_its_run():
+    """Behind a proxy (Docker's port publishing) a SuperLink that is gone ends in a TLS error,
+    which Flower doesn't retry - no "Giving up reconnection" line, only the wrapper's."""
+    lc, supervisor = _client(seen={JOINED, LOST}, alive=False)
+
+    assert lc.wait_until_client_done(poll_interval=0, exit_grace=0) is None
+
+
+def test_a_supernode_that_crashed_after_joining_failed():
+    lc, supervisor = _client(seen={JOINED, CRASHED}, alive=False,
+                             output=f"{CRASHED}: ValueError: boom")
+
+    error = lc.wait_until_client_done(poll_interval=0, exit_grace=0)
+
+    assert error.endswith(f"{CRASHED}: ValueError: boom")
+
+
+def test_a_supernode_that_gave_up_but_hangs_is_stopped_and_finished_its_run():
+    """Flower 1.44: after "Giving up reconnection" the process stays alive on a non-daemon
+    thread - we end it, and that still counts as the end of the run, not as a stop()."""
+    lc, supervisor = _client(seen={JOINED, GAVE_UP}, alive=True)
+
+    assert lc.wait_until_client_done(poll_interval=0, exit_grace=0) is None
+    assert supervisor.stopped
+    assert lc.stopped is False
+
+
+def test_a_supernode_that_gave_up_gets_the_grace_period_to_exit_by_itself(monkeypatch):
+    lc, supervisor = _client(seen={JOINED, GAVE_UP}, alive=True)
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        supervisor.alive = False  # exits by itself during the grace period
+    monkeypatch.setattr(lifecycle_module.time, "sleep", sleep)
+
+    assert lc.wait_until_client_done(poll_interval=0.5, exit_grace=60) is None
+    assert sleeps == [0.5]
+    assert not supervisor.stopped
+
+
+def test_a_running_supernode_is_waited_for_until_it_gives_up(monkeypatch):
+    lc, supervisor = _client(seen={JOINED}, alive=True)
+    polls = []
+
+    def sleep(seconds):
+        polls.append(seconds)
+        if len(polls) == 3:
+            supervisor.seen.add(GAVE_UP)
+    monkeypatch.setattr(lifecycle_module.time, "sleep", sleep)
+
+    assert lc.wait_until_client_done(poll_interval=0.5, exit_grace=0) is None
+    assert len(polls) == 3
+    assert supervisor.stopped
 
 
 def test_a_supernode_that_never_joined_the_superlink_failed():
-    lc = FlowerRunLifecycle(FlowerApp())
-    lc.start_as_client(superlink_address="x:1")
-    supervisor = FakeSupervisor.instances[0]
-    supervisor.seen = {lifecycle_module.SUPERNODE_GAVE_UP_MARKER}
-    supervisor.output = "Exit Code: 305"
+    lc, supervisor = _client(seen={GAVE_UP}, alive=True, output="Exit Code: 305")
 
-    error = lc.wait_until_client_done()
+    error = lc.wait_until_client_done(poll_interval=0, exit_grace=0)
 
     assert error == "flower-supernode exited with code 1 without finishing a run: Exit Code: 305"
 
 
 def test_a_supernode_that_crashed_while_joined_failed():
-    lc = FlowerRunLifecycle(FlowerApp())
-    lc.start_as_client(superlink_address="x:1")
-    FakeSupervisor.instances[0].seen = {lifecycle_module.SUPERNODE_JOINED_MARKER}
+    lc, supervisor = _client(seen={JOINED}, alive=False)
 
-    assert lc.wait_until_client_done().startswith("flower-supernode exited with code 1")
+    error = lc.wait_until_client_done(poll_interval=0, exit_grace=0)
+
+    assert error.startswith("flower-supernode exited with code 1")
+    assert not supervisor.stopped
+
+
+def test_a_supernode_stopped_from_outside_ends_the_wait():
+    lc, supervisor = _client(seen={JOINED}, alive=True)
+    lc.stop()
+
+    lc.wait_until_client_done(poll_interval=0, exit_grace=0)
+
+    assert lc.stopped is True
 
 
 def test_stop_marks_the_lifecycle_stopped():
