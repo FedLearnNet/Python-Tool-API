@@ -4,11 +4,12 @@ attempt - the same AGGREGATOR/CLIENT distinction FL-Net's own path already uses)
 aggregator, drives `flwr run`/`flwr list` to completion and reports status back through the
 `FederatedStatusReporter`.
 
-The client (SuperNode) side intentionally does *not* poll `flwr list` at all: a SuperNode has no
-API to ask "is my current run done", and in this architecture it doesn't need one - the
-orchestrator (Learning APIs) already ends every attempt of a step explicitly when the whole run
-finishes, the same way it already does for every other attempt type - see
-`FederatedWorkerManager._start_federated_run_flnet` for that existing path's own equivalent.
+A SuperNode has no API to ask "is my current run done", and Learning APIs doesn't end a
+clinic's attempt for it either: like every FL-Net app, the clinic's app ends its own step. The
+platform's aggregator container - and its SuperLink with it - stops once the run is over, so
+the SuperNode runs with a bounded reconnect time: it exits once the SuperLink stayed gone that
+long, and having joined it before, that exit is the end of the run (verified against Flower
+1.44 - see `wait_until_client_done`).
 """
 from __future__ import annotations
 
@@ -37,6 +38,13 @@ DEFAULT_SUPERLINK_PORT = 8000
 DEFAULT_POLL_INTERVAL_SECONDS = 3.0
 # How long a freshly started SuperLink may take to accept connections.
 SUPERLINK_STARTUP_TIMEOUT_SECONDS = 60.0
+# How long a SuperNode keeps trying to (re)connect before it exits (`--max-wait-time`) - covers
+# the aggregator's SuperLink still starting up, and is how long a clinic's attempt outlives the
+# end of the run.
+SUPERNODE_RECONNECT_TIMEOUT_SECONDS = 120
+# SuperNode log lines (Flower 1.44): it joined the SuperLink / it stopped trying to reach it.
+SUPERNODE_JOINED_MARKER = "SuperNode ID:"
+SUPERNODE_GAVE_UP_MARKER = "Giving up reconnection"
 
 
 class FlowerRunLifecycle:
@@ -51,6 +59,7 @@ class FlowerRunLifecycle:
         self._registered_keys: set[str] = set()
         self._register_lock = threading.Lock()
         self._saved_model_path: Optional[Path] = None
+        self._stopped = False
 
     def run_as_aggregator(
             self,
@@ -201,9 +210,10 @@ class FlowerRunLifecycle:
             auth_private_key: Optional[Path] = None,
             node_config: Optional[dict[str, str]] = None,
     ) -> None:
-        """Starts the SuperNode and leaves it running; does not block. `stop()` ends it. There is
-        deliberately no run-completion polling here - see the module docstring."""
-        args = ["--superlink", superlink_address]
+        """Starts the SuperNode and leaves it running; does not block. `wait_until_client_done()`
+        waits for the end of the run, `stop()` ends it early."""
+        args = ["--superlink", superlink_address,
+                "--max-wait-time", str(SUPERNODE_RECONNECT_TIMEOUT_SECONDS)]
         if root_certificates is not None:
             args += ["--root-certificates", str(root_certificates)]
         else:
@@ -213,12 +223,35 @@ class FlowerRunLifecycle:
         if node_config:
             pairs = " ".join(f'{key}="{value}"' for key, value in node_config.items())
             args += ["--node-config", pairs]
-        self._supervisor = FlowerProcessSupervisor("flower-supernode", args)
+        self._supervisor = FlowerProcessSupervisor(
+            "flower-supernode", args,
+            watch_for=(SUPERNODE_JOINED_MARKER, SUPERNODE_GAVE_UP_MARKER))
         self._supervisor.start()
+
+    def wait_until_client_done(self) -> Optional[str]:
+        """Blocks until the SuperNode exits. None when it had joined the SuperLink and then gave
+        up reaching it again - the platform's aggregator ended the run and its SuperLink with
+        it; the error otherwise (it never got through, or it crashed). Flower exits 1 either way,
+        so the exit code tells neither apart."""
+        if self._supervisor is None:
+            return "flower-supernode was never started"
+        exit_code = self._supervisor.wait()
+        if (self._supervisor.has_seen(SUPERNODE_JOINED_MARKER)
+                and self._supervisor.has_seen(SUPERNODE_GAVE_UP_MARKER)):
+            return None
+        output = self._supervisor.output_tail().strip()
+        return (f"flower-supernode exited with code {exit_code} without finishing a run"
+                + (f": {output}" if output else ""))
+
+    @property
+    def stopped(self) -> bool:
+        """True once `stop()` was called - the SuperNode's exit then is no result of its own."""
+        return self._stopped
 
     def is_alive(self) -> bool:
         return self._supervisor is not None and self._supervisor.is_alive()
 
     def stop(self) -> None:
+        self._stopped = True
         if self._supervisor is not None:
             self._supervisor.stop()

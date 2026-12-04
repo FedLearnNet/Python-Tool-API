@@ -121,3 +121,17 @@ def test_the_process_runs_in_the_given_directory_with_the_extra_env(tmp_path):
     model_dir, path = (tmp_path / "seen.txt").read_text().split("|", 1)
     assert model_dir == "/models"
     assert path  # the rest of the environment is kept, not replaced
+
+
+def test_wait_returns_the_exit_code_and_remembers_watched_markers_past_the_tail():
+    supervisor = FlowerProcessSupervisor(sys.executable, [
+        "-c", "import sys\nprint('SuperNode ID: 7')\nfor i in range(200): print(i)\nsys.exit(1)",
+    ], watch_for=("SuperNode ID:", "Giving up reconnection"))
+    assert supervisor.wait() is None
+
+    supervisor.start()
+
+    assert supervisor.wait() == 1
+    assert supervisor.has_seen("SuperNode ID:")
+    assert not supervisor.has_seen("Giving up reconnection")
+    assert "SuperNode ID" not in supervisor.output_tail()

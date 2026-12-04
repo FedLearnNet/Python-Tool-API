@@ -54,7 +54,12 @@ class _FakeFlowerRunLifecycle:
         self.registered: list = []
         self.register_error = None
         self.saved_model = None
+        self.client_error = None
+        self.stopped = False
         _FakeFlowerRunLifecycle.instances.append(self)
+
+    def wait_until_client_done(self):
+        return self.client_error
 
     def saved_model_path(self):
         return self.saved_model
@@ -198,20 +203,53 @@ def test_an_aggregator_run_that_fails_reports_error_with_the_failure_reason():
     assert finish.error == "No heartbeat received from the task"
 
 
-def test_a_flower_tagged_client_run_starts_the_supernode_and_keeps_its_lifecycle_registered():
+def test_a_flower_tagged_client_run_starts_the_supernode_and_finishes_once_it_is_done():
     ws_client = _RecordingWsClient()
     manager = make_manager(ws_client)
 
     manager._start_federated_run_flower(client_run_dto(), RunType.FEDERATED_RUN)
 
-    assert ws_client.statuses() == ["STARTED", "RUNNING"]
+    assert ws_client.statuses() == ["STARTED", "RUNNING", "FINISHED"]
     lifecycle = _FakeFlowerRunLifecycle.instances[0]
     assert lifecycle.client_calls == [{
         "superlink_address": "platform.example:8000",
         "root_certificates": None,
         "auth_private_key": None,
     }]
-    assert manager._flower_lifecycles[2] is lifecycle
+    assert 2 not in manager._flower_lifecycles
+
+
+def _client_lifecycle(**attributes):
+    def create(flower_app):
+        lifecycle = _FakeFlowerRunLifecycle(flower_app)
+        for name, value in attributes.items():
+            setattr(lifecycle, name, value)
+        return lifecycle
+    return create
+
+
+def test_a_client_whose_supernode_fails_reports_error(monkeypatch):
+    monkeypatch.setattr(federated_worker_manager, "FlowerRunLifecycle",
+                        _client_lifecycle(client_error="flower-supernode exited with code 1"))
+    ws_client = _RecordingWsClient()
+    manager = make_manager(ws_client)
+
+    manager._start_federated_run_flower(client_run_dto(), RunType.FEDERATED_RUN)
+
+    finish = ws_client.messages[-1].message
+    assert finish.status == "ERROR"
+    assert finish.error == "flower-supernode exited with code 1"
+
+
+def test_a_client_whose_supernode_was_stopped_reports_nothing_more(monkeypatch):
+    monkeypatch.setattr(federated_worker_manager, "FlowerRunLifecycle",
+                        _client_lifecycle(stopped=True))
+    ws_client = _RecordingWsClient()
+    manager = make_manager(ws_client)
+
+    manager._start_federated_run_flower(client_run_dto(), RunType.FEDERATED_RUN)
+
+    assert ws_client.statuses() == ["STARTED", "RUNNING"]
 
 
 def test_a_client_run_with_a_provisioned_ca_certificate_writes_it_locally_and_uses_it():
@@ -311,7 +349,7 @@ def test_a_tls_client_registers_its_supernode_key_before_starting_and_uses_its_p
     assert request.public_key.startswith("ecdsa-sha2-nistp384 ")
     [call] = _FakeFlowerRunLifecycle.instances[0].client_calls
     assert b"OPENSSH PRIVATE KEY" in call["auth_private_key"].read_bytes()
-    assert ws_client.statuses() == ["STARTED", "RUNNING"]
+    assert ws_client.statuses() == ["STARTED", "RUNNING", "FINISHED"]
     assert manager._pending_registrations == {}
 
 

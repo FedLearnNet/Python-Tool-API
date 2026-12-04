@@ -31,11 +31,15 @@ class FlowerProcessSupervisor:
     process it supervises."""
 
     def __init__(self, binary: str, args: Sequence[str], *, cwd: Optional[Path] = None,
-                 extra_env: Optional[Mapping[str, str]] = None):
+                 extra_env: Optional[Mapping[str, str]] = None, watch_for: Sequence[str] = ()):
         self.binary = binary
         self.args = list(args)
         self.cwd = cwd
         self.extra_env = dict(extra_env or {})
+        # Markers remembered once any output line contained them - the tail alone may have
+        # scrolled past them by the time the process exits.
+        self.watch_for = tuple(watch_for)
+        self._seen: set[str] = set()
         self._process: Optional[subprocess.Popen] = None
         self._output_tail: deque[str] = deque(maxlen=OUTPUT_TAIL_LINES)
         self._drain_thread: Optional[threading.Thread] = None
@@ -48,6 +52,7 @@ class FlowerProcessSupervisor:
             logging.info("Starting %s %s", self.binary, " ".join(self.args))
             env = {**os.environ, **self.extra_env} if self.extra_env else None
             self._output_tail.clear()
+            self._seen.clear()
             self._process = subprocess.Popen(  # noqa: S603 - binary/args are our own config, not user input
                 [self.binary, *self.args],
                 stdout=subprocess.PIPE,
@@ -68,6 +73,7 @@ class FlowerProcessSupervisor:
             line = line.rstrip()
             if line:
                 self._output_tail.append(line)
+                self._seen.update(marker for marker in self.watch_for if marker in line)
                 logging.info("[%s] %s", self.binary, line)
 
     def _wait_for_output(self, timeout: float = 2.0) -> str:
@@ -76,6 +82,24 @@ class FlowerProcessSupervisor:
         if self._drain_thread is not None:
             self._drain_thread.join(timeout)
         return "\n".join(self._output_tail)
+
+    def has_seen(self, marker: str) -> bool:
+        """True once an output line contained `marker` (one of `watch_for`)."""
+        return marker in self._seen
+
+    def output_tail(self) -> str:
+        return "\n".join(self._output_tail)
+
+    def wait(self) -> Optional[int]:
+        """Blocks until the process exits and its output was read; its exit code (None if it was
+        never started)."""
+        with self._lock:
+            process = self._process
+        if process is None:
+            return None
+        exit_code = process.wait()
+        self._wait_for_output()
+        return exit_code
 
     def is_alive(self) -> bool:
         with self._lock:

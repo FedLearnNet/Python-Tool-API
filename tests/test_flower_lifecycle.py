@@ -17,15 +17,29 @@ class FakeSupervisor:
 
     instances: list["FakeSupervisor"] = []
 
-    def __init__(self, binary, args, *, cwd=None, extra_env=None):
+    def __init__(self, binary, args, *, cwd=None, extra_env=None, watch_for=()):
         self.binary = binary
         self.args = args
         self.cwd = cwd
         self.extra_env = extra_env or {}
+        self.watch_for = watch_for
+        self.seen: set[str] = set()
+        self.exit_code = 1
+        self.output = ""
         self.started = False
         self.stopped = False
         self.alive = True
         FakeSupervisor.instances.append(self)
+
+    def wait(self):
+        self.alive = False
+        return self.exit_code
+
+    def has_seen(self, marker):
+        return marker in self.seen
+
+    def output_tail(self):
+        return self.output
 
     def start(self):
         self.started = True
@@ -224,7 +238,8 @@ def test_start_as_client_uses_insecure_when_no_root_certificates_given():
 
     supervisor = FakeSupervisor.instances[0]
     assert supervisor.binary == "flower-supernode"
-    assert supervisor.args == ["--superlink", "superlink.example:9092", "--insecure"]
+    assert supervisor.args == ["--superlink", "superlink.example:9092", "--max-wait-time", "120",
+                               "--insecure"]
     assert supervisor.started
 
 
@@ -240,7 +255,7 @@ def test_start_as_client_with_tls_auth_and_node_config():
 
     supervisor = FakeSupervisor.instances[0]
     assert supervisor.args == [
-        "--superlink", "superlink.example:9092",
+        "--superlink", "superlink.example:9092", "--max-wait-time", "120",
         "--root-certificates", "/certs/ca.crt",
         "--auth-supernode-private-key", "/keys/supernode.key",
         "--node-config", 'partition-id="0" num-partitions="2"',
@@ -480,3 +495,45 @@ def test_wait_until_listening_gives_up_after_the_timeout(monkeypatch):
     with pytest.raises(FlowerProcessError, match="did not accept connections"):
         _lifecycle_with(FakeSupervisor("flower-superlink", []))._wait_until_listening(
             _free_port(), timeout=0.5)
+
+
+def test_a_supernode_that_joined_and_then_lost_the_superlink_finished_its_run():
+    lc = FlowerRunLifecycle(FlowerApp())
+    lc.start_as_client(superlink_address="x:1")
+    supervisor = FakeSupervisor.instances[0]
+    assert supervisor.watch_for == (lifecycle_module.SUPERNODE_JOINED_MARKER,
+                                    lifecycle_module.SUPERNODE_GAVE_UP_MARKER)
+    supervisor.seen = {lifecycle_module.SUPERNODE_JOINED_MARKER,
+                       lifecycle_module.SUPERNODE_GAVE_UP_MARKER}
+
+    assert lc.wait_until_client_done() is None
+
+
+def test_a_supernode_that_never_joined_the_superlink_failed():
+    lc = FlowerRunLifecycle(FlowerApp())
+    lc.start_as_client(superlink_address="x:1")
+    supervisor = FakeSupervisor.instances[0]
+    supervisor.seen = {lifecycle_module.SUPERNODE_GAVE_UP_MARKER}
+    supervisor.output = "Exit Code: 305"
+
+    error = lc.wait_until_client_done()
+
+    assert error == "flower-supernode exited with code 1 without finishing a run: Exit Code: 305"
+
+
+def test_a_supernode_that_crashed_while_joined_failed():
+    lc = FlowerRunLifecycle(FlowerApp())
+    lc.start_as_client(superlink_address="x:1")
+    FakeSupervisor.instances[0].seen = {lifecycle_module.SUPERNODE_JOINED_MARKER}
+
+    assert lc.wait_until_client_done().startswith("flower-supernode exited with code 1")
+
+
+def test_stop_marks_the_lifecycle_stopped():
+    lc = FlowerRunLifecycle(FlowerApp())
+    lc.start_as_client(superlink_address="x:1")
+    assert lc.stopped is False
+
+    lc.stop()
+
+    assert lc.stopped is True

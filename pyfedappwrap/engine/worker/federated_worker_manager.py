@@ -374,10 +374,12 @@ class FederatedWorkerManager(Observer):
                     auth_private_key=auth_private_key,
                 )
                 reporter.update_run(status="RUNNING")
-                # Deliberately NOT discarded here: start_as_client() doesn't block, the
-                # SuperNode keeps running, and this is our only handle to stop it later (when
-                # the orchestrator ends this attempt, the same way every other attempt type's
-                # container lifecycle already ends - see lifecycle.py's module docstring).
+                # Blocks this thread until the run is over, like the aggregator branch above:
+                # the SuperNode exits once the platform's SuperLink went away for good.
+                error = lifecycle.wait_until_client_done()
+                self._discard_flower_lifecycle(run_id)
+                if not lifecycle.stopped:
+                    reporter.finish_run(status="ERROR" if error else "FINISHED", error=error)
         except Exception as exc:
             self._discard_flower_lifecycle(run_id)
             logging.exception("Flower run %s crashed: %s", run_id, exc)
