@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import subprocess
 import threading
 from collections import deque
@@ -20,6 +21,31 @@ from typing import Mapping, Optional, Sequence
 
 # How many of the process's last output lines an error message carries.
 OUTPUT_TAIL_LINES = 50
+
+_ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
+# Flower lines that only clutter the console log: the SuperLink's per-request HTTP access log
+# (most of its output - every `flwr list` poll and Fleet API call) and the update-notice box.
+_CONSOLE_NOISE = ("[uvicorn.access]",)
+_CONSOLE_BOX_CHARS = ("╭", "│", "╰")
+_EMPTY_LOG_LINE = re.compile(r"(DEBUG|INFO|WARNING|ERROR)\s*:?\s*")
+
+
+def console_line(line: str) -> Optional[str]:
+    """A Flower output line as it should appear in the tool's console log (colours removed), or
+    None if it isn't worth showing there."""
+    clean = _ANSI_ESCAPE.sub("", line).rstrip()
+    stripped = clean.strip()
+    if not stripped or _EMPTY_LOG_LINE.fullmatch(stripped):
+        return None
+    if stripped.startswith(_CONSOLE_BOX_CHARS) or any(noise in clean for noise in _CONSOLE_NOISE):
+        return None
+    return clean
+
+
+def console_print(source: str, message: str) -> None:
+    """Writes one line to the tool's console log - the output FL-Net shows for an attempt only
+    carries what the process prints, not its `logging` output."""
+    print(f"[{source}] {message}", flush=True)
 
 
 class FlowerProcessError(RuntimeError):
@@ -78,6 +104,9 @@ class FlowerProcessSupervisor:
                 self._output_tail.append(line)
                 self._seen.update(marker for marker in self.watch_for if marker in line)
                 logging.info("[%s] %s", self.binary, line)
+                shown = console_line(line)
+                if shown is not None:
+                    console_print(self.binary, shown)
 
     def _wait_for_output(self, timeout: float = 2.0) -> str:
         """The last lines the process wrote, once its output has been read to the end (or after

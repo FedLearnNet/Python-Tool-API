@@ -4,7 +4,11 @@ import time
 
 import pytest
 
-from pyfedappwrap.engine.service.flower.process import FlowerProcessError, FlowerProcessSupervisor
+from pyfedappwrap.engine.service.flower.process import (
+    FlowerProcessError,
+    FlowerProcessSupervisor,
+    console_line,
+)
 
 
 def long_running_args():
@@ -146,3 +150,33 @@ def test_a_launcher_starts_the_process_in_place_of_its_binary():
     assert supervisor.wait() == 0
     assert supervisor.output_tail() == "['--flag']"
     assert supervisor.binary == "flower-supernode"
+
+
+# --- Console log (Flower output shown in FL-Net) ---
+
+
+@pytest.mark.parametrize("line, shown", [
+    ("\x1b[92mINFO \x1b[0m:      SuperNode ID: 85471", "INFO :      SuperNode ID: 85471"),
+    ("\x1b[92mINFO \x1b[0m:      [ROUND 1/3]", "INFO :      [ROUND 1/3]"),
+    ("\x1b[93mWARNING \x1b[0m:   Connection attempt failed", "WARNING :   Connection attempt failed"),
+    ('2026-12-07T11:32:34Z INFO [uvicorn.access] 127.0.0.1:1 - "POST /v1/control/list-runs" 200', None),
+    ("╭──── Update available ────╮", None),
+    ("│ A newer Flower version is available: 1.44.0 -> 1.45.0 │", None),
+    ("\x1b[92mINFO \x1b[0m:      ", None),
+    ("   ", None),
+])
+def test_console_line_keeps_flowers_messages_and_drops_noise(line, shown):
+    assert console_line(line) == shown
+
+
+def test_the_processs_output_reaches_the_console_log_without_the_noise(capsys):
+    script = ("print('\\x1b[92mINFO \\x1b[0m:      SuperNode ID: 7');"
+              "print('x INFO [uvicorn.access] \"POST /v1/fleet/pull-messages\" 200')")
+    supervisor = FlowerProcessSupervisor("flower-supernode", ["-c", script],
+                                         launcher=[sys.executable])
+    supervisor.start()
+    supervisor.wait()
+
+    out = capsys.readouterr().out
+    assert "[flower-supernode] INFO :      SuperNode ID: 7" in out
+    assert "uvicorn.access" not in out

@@ -35,7 +35,12 @@ from pyfedappwrap.engine.service.flower.cli import (
     status_is_successful,
 )
 from pyfedappwrap.engine.service.flower.federation_config import ensure_local_federation
-from pyfedappwrap.engine.service.flower.process import FlowerProcessError, FlowerProcessSupervisor
+from pyfedappwrap.engine.service.flower.process import (
+    FlowerProcessError,
+    FlowerProcessSupervisor,
+    console_line,
+    console_print,
+)
 from pyfedappwrap.engine.service.flower.supernode_entry import (
     CRASHED_MARKER as SUPERNODE_CRASHED_MARKER,
     LOST_SUPERLINK_MARKER as SUPERNODE_LOST_SUPERLINK_MARKER,
@@ -62,6 +67,9 @@ SUPERNODE_ENDED_MARKERS = (SUPERNODE_GAVE_UP_MARKER, SUPERNODE_LOST_SUPERLINK_MA
 # still take to exit by itself before we stop it.
 SUPERNODE_POLL_INTERVAL_SECONDS = 1.0
 SUPERNODE_EXIT_GRACE_SECONDS = 5.0
+# Console log prefixes: our own milestones, and the ServerApp's log fetched after the run.
+CONSOLE_SOURCE = "flower"
+SERVER_APP_CONSOLE_SOURCE = "ServerApp"
 
 
 class FlowerRunLifecycle:
@@ -132,28 +140,56 @@ class FlowerRunLifecycle:
                 port, ca_certfile=ssl_ca_certfile if tls_enabled else None)
             self._supernode_auth = enable_supernode_auth
             self._federation = federation
+            console_print(CONSOLE_SOURCE, f"SuperLink listening on port {port} ("
+                          + ("TLS, SuperNode authentication on" if tls_enabled else "insecure")
+                          + ")")
             if report_running:
                 report_running()
             flower_run_id = self.cli.run(self.flower_app.app_dir, federation)
             logging.info("Flower run %s submitted on federation %s", flower_run_id, federation)
+            console_print(CONSOLE_SOURCE, f"Flower run {flower_run_id} submitted "
+                                          f"({self.flower_app.app_dir})")
 
             status_dict = {}
+            last_status = None
             while True:
                 self._supervisor.check_alive()
                 status_dict = self.cli.list_run(federation, flower_run_id)
                 status = status_dict.get("status")
+                if status != last_status:
+                    console_print(CONSOLE_SOURCE, f"Flower run {flower_run_id}: {status}")
+                    last_status = status
                 if status_is_finished(status):
                     break
                 time.sleep(poll_interval)
 
+            self._print_server_app_log(federation, flower_run_id)
             if not status_is_successful(status_dict.get("status")):
                 return False, status_dict.get("status-details") or status_dict.get("status")
-            return self._confirm_model_saved(model_dir, started_at)
+            result = self._confirm_model_saved(model_dir, started_at)
+            console_print(CONSOLE_SOURCE, f"Model saved: {self._saved_model_path}" if result[0]
+                          else f"No model: {result[1]}")
+            return result
         except (FlowerProcessError, FlowerCliError) as exc:
             return False, str(exc)
         finally:
             self._federation = None
             self._supervisor.stop()
+
+    def _print_server_app_log(self, federation: str, flower_run_id: str) -> None:
+        """Copies the finished run's ServerApp log (strategy, rounds, results) into the console
+        log - Flower keeps it per run on the SuperLink, not in the SuperLink's own output."""
+        # Only diagnostics: whatever goes wrong here must not change the run's result.
+        try:
+            for line in self.cli.log(federation, flower_run_id).splitlines():
+                shown = console_line(line)
+                if shown is None or shown.startswith("Using SuperLink"):
+                    continue
+                if "Installed: [" in shown:  # the full dependency list of the app's environment
+                    shown = shown.split("Installed: [", 1)[0] + "Installed: [...]"
+                console_print(SERVER_APP_CONSOLE_SOURCE, shown)
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            console_print(SERVER_APP_CONSOLE_SOURCE, f"log not available: {exc}")
 
     def _wait_until_listening(
             self, port: int, timeout: float = SUPERLINK_STARTUP_TIMEOUT_SECONDS) -> None:
@@ -212,6 +248,7 @@ class FlowerRunLifecycle:
             try:
                 node_id = self.cli.supernode_register(key_path, federation, name=name)
                 logging.info("Registered SuperNode %s as node %s", name or "", node_id)
+                console_print(CONSOLE_SOURCE, f"Registered SuperNode {name or ''} as node {node_id}")
             except FlowerCliError as exc:
                 if not is_already_registered(exc):
                     raise
@@ -243,6 +280,9 @@ class FlowerRunLifecycle:
         self._supervisor = FlowerProcessSupervisor(
             "flower-supernode", args, launcher=SUPERNODE_LAUNCHER,
             watch_for=(SUPERNODE_JOINED_MARKER, *SUPERNODE_ENDED_MARKERS))
+        console_print(CONSOLE_SOURCE, f"Starting SuperNode, connecting to {superlink_address} ("
+                      + ("TLS" if root_certificates is not None else "insecure")
+                      + (", authenticated" if auth_private_key is not None else "") + ")")
         self._supervisor.start()
 
     def wait_until_client_done(
@@ -276,6 +316,7 @@ class FlowerRunLifecycle:
         lost_superlink = (supervisor.has_seen(SUPERNODE_GAVE_UP_MARKER)
                           or supervisor.has_seen(SUPERNODE_LOST_SUPERLINK_MARKER))
         if supervisor.has_seen(SUPERNODE_JOINED_MARKER) and lost_superlink:
+            console_print(CONSOLE_SOURCE, "Run ended: the platform closed its SuperLink")
             return None
         output = supervisor.output_tail().strip()
         return (f"flower-supernode exited with code {exit_code} without finishing a run"

@@ -155,3 +155,20 @@ def test_supernode_register_other_failures_are_not_mistaken_for_already_register
         cli.supernode_register(Path("key.pub"), "flnet-local")
 
     assert not is_already_registered(raised.value)
+
+
+def test_log_returns_the_runs_server_app_log_as_text(monkeypatch):
+    cli = FlowerCli()
+    run_call = Mock(return_value=completed("INFO :      [ROUND 1/3]\n"))
+    monkeypatch.setattr(subprocess, "run", run_call)
+
+    assert cli.log("flnet-local", "42") == "INFO :      [ROUND 1/3]\n"
+    assert run_call.call_args.args[0] == ["flwr", "log", "42", "flnet-local", "--show"]
+
+
+def test_log_raises_when_flwr_log_fails(monkeypatch):
+    cli = FlowerCli()
+    monkeypatch.setattr(subprocess, "run", Mock(return_value=completed("", 1, "no such run")))
+
+    with pytest.raises(FlowerCliError, match="no such run"):
+        cli.log("flnet-local", "42")

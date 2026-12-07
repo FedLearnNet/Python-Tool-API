@@ -77,6 +77,23 @@ class FlowerCli:
             raise FlowerCliError(f"flwr supernode register reported success without a node-id: {response}")
         return str(node_id)
 
+    def log(self, federation: str, run_id: str) -> str:
+        """The run's ServerApp log as plain text: `flwr log RUN_ID [SUPERLINK] --show` (no JSON
+        format exists for it; confirmed on 1.44.0 - strategy setup, every round's sampling and
+        aggregation, final results)."""
+        command = [self.binary, "log", run_id, federation, "--show"]
+        logging.info("Running: %s", " ".join(command))
+        try:
+            result = subprocess.run(  # noqa: S603 - args are our own config, not user input
+                command, capture_output=True, text=True, timeout=self.timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise FlowerCliError(f"{' '.join(command)} timed out after {self.timeout}s") from exc
+        if result.returncode != 0:
+            raise FlowerCliError(
+                f"{' '.join(command)} failed (exit {result.returncode}): {result.stderr.strip()}")
+        return result.stdout
+
     def _invoke(self, args: list[str]) -> dict[str, Any]:
         command = [self.binary, *args]
         logging.info("Running: %s", " ".join(command))

@@ -619,3 +619,39 @@ def test_stop_marks_the_lifecycle_stopped():
     lc.stop()
 
     assert lc.stopped is True
+
+
+# --- Console log ---
+
+def test_run_as_aggregator_prints_milestones_and_the_server_app_log(monkeypatch, capsys):
+    monkeypatch.setattr(lifecycle_module.time, "sleep", Mock())
+    lc = FlowerRunLifecycle(FlowerApp(app_dir="flower_app"), cli=Mock())
+    lc.cli.run.return_value = "777"
+    lc.cli.list_run.side_effect = [{"status": "running"}, {"status": "running"},
+                                   {"status": "finished:completed"}]
+    lc.cli.log.return_value = ("Using SuperLink: flnet-local (127.0.0.1:8000)\n"
+                               "\x1b[92mINFO \x1b[0m:      [ROUND 1/3]\n"
+                               "\x1b[92mINFO \x1b[0m:      Installed: [numpy==2.4.6, uv==0.13]\n"
+                               "\x1b[92mINFO \x1b[0m:      \n")
+
+    assert lc.run_as_aggregator(poll_interval=0.0) == (True, None)
+
+    out = capsys.readouterr().out.splitlines()
+    assert "[flower] SuperLink listening on port 8000 (insecure)" in out
+    assert "[flower] Flower run 777 submitted (flower_app)" in out
+    assert out.count("[flower] Flower run 777: running") == 1  # only when the status changes
+    assert "[flower] Flower run 777: finished:completed" in out
+    assert "[ServerApp] INFO :      [ROUND 1/3]" in out
+    assert "[ServerApp] INFO :      Installed: [...]" in out
+    assert not any("Using SuperLink" in line for line in out)
+    lc.cli.log.assert_called_once_with("flnet-local", "777")
+
+
+def test_a_server_app_log_that_cant_be_fetched_does_not_change_the_result(capsys):
+    lc = FlowerRunLifecycle(FlowerApp(), cli=Mock())
+    lc.cli.run.return_value = "1"
+    lc.cli.list_run.return_value = {"status": "finished:completed"}
+    lc.cli.log.side_effect = FlowerCliError("no such run")
+
+    assert lc.run_as_aggregator(poll_interval=0.0) == (True, None)
+    assert "[ServerApp] log not available: no such run" in capsys.readouterr().out
