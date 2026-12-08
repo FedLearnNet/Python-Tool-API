@@ -237,7 +237,7 @@ class FlowerRunLifecycle:
         if federation is None:
             raise FlowerCliError("The SuperLink of this run is not running yet")
         if not self._supernode_auth:
-            # No allowlist to add to - any SuperNode may connect (first, insecure run).
+            # No allowlist to add to - any SuperNode may connect (insecure local run).
             return
         with self._register_lock:
             if public_key in self._registered_keys:

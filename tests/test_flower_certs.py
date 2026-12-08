@@ -1,8 +1,8 @@
-import datetime
+import dataclasses
 
+import pytest
 from cryptography import x509
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives import serialization
 
 from pyfedappwrap.engine.service.flower import certs
 
@@ -11,87 +11,67 @@ def _load_cert(path):
     return x509.load_pem_x509_certificate(path.read_bytes())
 
 
-def _stored_ca(validity_days=397):
-    key, cert = certs._self_signed_ca()
-    if validity_days != 397:
-        now = datetime.datetime.now(datetime.timezone.utc)
-        cert = (x509.CertificateBuilder().subject_name(cert.subject).issuer_name(cert.issuer)
-                .public_key(key.public_key()).serial_number(x509.random_serial_number())
-                .not_valid_before(now - datetime.timedelta(days=1))
-                .not_valid_after(now + datetime.timedelta(days=validity_days))
-                .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
-                .sign(key, hashes.SHA256()))
-    return certs._pem_pair(key, cert)
+def test_write_superlink_tls_writes_the_received_material(tmp_path):
+    tls = certs.generate_run_tls(["platform.example", "127.0.0.1"])
+
+    files = certs.write_superlink_tls(tmp_path, tls)
+
+    assert files.ca_cert_path.read_text() == tls.ca_certificate
+    assert files.leaf_cert_path.read_text() == tls.superlink_certificate
+    leaf_cert = _load_cert(files.leaf_cert_path)
+    # A clinic given the run's CA verifies the SuperLink's leaf.
+    leaf_cert.verify_directly_issued_by(_load_cert(files.ca_cert_path))
+    key = serialization.load_pem_private_key(files.leaf_key_path.read_bytes(), password=None)
+    assert key.public_key() == leaf_cert.public_key()
+    assert b"BEGIN EC PRIVATE KEY" in files.leaf_key_path.read_bytes()
+    assert oct(files.leaf_key_path.stat().st_mode & 0o777) == "0o600"
 
 
-def _assert_signed_by(ca_cert, leaf_cert):
-    assert leaf_cert.issuer == ca_cert.subject
-    ca_cert.public_key().verify(
-        leaf_cert.signature,
-        leaf_cert.tbs_certificate_bytes,
-        ec.ECDSA(leaf_cert.signature_hash_algorithm),
-    )
+def test_generate_run_tls_covers_the_given_hostnames():
+    tls = certs.generate_run_tls(["platform.example", "127.0.0.1"])
+
+    leaf = x509.load_pem_x509_certificate(tls.superlink_certificate.encode())
+    san = leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    assert san.get_values_for_type(x509.DNSName) == ["platform.example"]
+    assert [str(ip) for ip in san.get_values_for_type(x509.IPAddress)] == ["127.0.0.1"]
 
 
-def test_first_run_without_a_stored_ca_runs_insecure_and_reports_a_new_ca(tmp_path):
-    tls = certs.prepare_superlink_tls(tmp_path, ["127.0.0.1"])
+def test_every_run_gets_its_own_ca():
+    first = certs.generate_run_tls(["127.0.0.1"])
+    second = certs.generate_run_tls(["127.0.0.1"])
 
-    assert tls.files is None
-    cert_pem, key_pem = tls.ca_to_report
-    key = serialization.load_pem_private_key(key_pem.encode(), password=None)
-    assert key.public_key() == x509.load_pem_x509_certificate(cert_pem.encode()).public_key()
+    assert first.ca_certificate != second.ca_certificate
 
 
-def test_a_stored_ca_signs_a_fresh_leaf_covering_the_given_hostnames(tmp_path):
-    cert_pem, key_pem = _stored_ca()
+def test_the_private_key_stays_out_of_the_repr():
+    tls = certs.generate_run_tls(["127.0.0.1"])
 
-    tls = certs.prepare_superlink_tls(tmp_path, ["127.0.0.1", "platform.example"],
-                                      ca_cert_pem=cert_pem, ca_key_pem=key_pem)
-
-    assert tls.ca_to_report is None
-    assert tls.files.ca_cert_path.read_text() == cert_pem
-    leaf_cert = _load_cert(tls.files.leaf_cert_path)
-    # A clinic given the stored CA verifies this run's SuperLink leaf.
-    ca_cert = x509.load_pem_x509_certificate(cert_pem.encode())
-    _assert_signed_by(ca_cert, leaf_cert)
-    assert leaf_cert.not_valid_after_utc <= ca_cert.not_valid_after_utc
-    san = leaf_cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
-    assert "platform.example" in [n.value for n in san if isinstance(n, x509.DNSName)]
-    assert oct(tls.files.leaf_key_path.stat().st_mode & 0o777) == "0o600"
+    assert tls.superlink_private_key not in repr(tls)
 
 
-def test_a_ca_close_to_expiry_is_still_used_this_run_and_a_replacement_is_reported(tmp_path):
-    cert_pem, key_pem = _stored_ca(validity_days=10)
+def test_a_key_that_does_not_belong_to_the_leaf_is_rejected(tmp_path):
+    tls = certs.generate_run_tls(["127.0.0.1"])
+    other = certs.generate_run_tls(["127.0.0.1"])
 
-    tls = certs.prepare_superlink_tls(tmp_path, ["127.0.0.1"],
-                                      ca_cert_pem=cert_pem, ca_key_pem=key_pem)
-
-    assert tls.files is not None
-    _assert_signed_by(x509.load_pem_x509_certificate(cert_pem.encode()),
-                      _load_cert(tls.files.leaf_cert_path))
-    assert tls.ca_to_report is not None
-    assert tls.ca_to_report[0] != cert_pem
+    with pytest.raises(ValueError, match="does not belong"):
+        certs.write_superlink_tls(tmp_path, dataclasses.replace(
+            tls, superlink_private_key=other.superlink_private_key))
 
 
-def test_an_expired_stored_ca_is_replaced_and_the_run_goes_insecure(tmp_path):
-    cert_pem, key_pem = _stored_ca(validity_days=-1)
+def test_a_leaf_signed_by_another_ca_is_rejected(tmp_path):
+    tls = certs.generate_run_tls(["127.0.0.1"])
+    other = certs.generate_run_tls(["127.0.0.1"])
 
-    tls = certs.prepare_superlink_tls(tmp_path, ["127.0.0.1"],
-                                      ca_cert_pem=cert_pem, ca_key_pem=key_pem)
-
-    assert tls.files is None
-    assert tls.ca_to_report is not None
+    with pytest.raises(ValueError, match="not signed by the run's CA"):
+        certs.write_superlink_tls(tmp_path, dataclasses.replace(
+            tls, ca_certificate=other.ca_certificate))
 
 
-def test_a_stored_ca_whose_key_does_not_match_is_replaced(tmp_path):
-    cert_pem, _ = _stored_ca()
-    _, other_key_pem = _stored_ca()
+def test_unreadable_material_is_rejected(tmp_path):
+    tls = certs.generate_run_tls(["127.0.0.1"])
 
-    tls = certs.prepare_superlink_tls(tmp_path, ["127.0.0.1"],
-                                      ca_cert_pem=cert_pem, ca_key_pem=other_key_pem)
-
-    assert tls.files is None
-    assert tls.ca_to_report is not None
+    with pytest.raises(ValueError, match="could not be read"):
+        certs.write_superlink_tls(tmp_path, dataclasses.replace(tls, ca_certificate="nope"))
 
 
 def test_write_ca_certificate_writes_the_given_content_verbatim(tmp_path):

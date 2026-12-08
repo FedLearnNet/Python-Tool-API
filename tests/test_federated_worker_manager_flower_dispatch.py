@@ -116,63 +116,41 @@ def client_run_dto(**overrides):
     return FederatedTestRunCreateDTO.model_validate(payload)
 
 
+def _run_tls_config():
+    from pyfedappwrap.engine.service.flower import certs
+    tls = certs.generate_run_tls(["platform.example", "127.0.0.1"])
+    return tls, {"caCertificate": tls.ca_certificate,
+                 "superlinkCertificate": tls.superlink_certificate,
+                 "superlinkPrivateKey": tls.superlink_private_key}
+
+
 def test_a_flower_tagged_aggregator_run_starts_the_superlink_and_reports_finished():
     ws_client = _RecordingWsClient()
     manager = make_manager(ws_client)
 
-    manager._start_federated_run_flower(aggregator_run_dto(), RunType.FEDERATED_RUN)
+    manager._start_federated_run_flower(aggregator_run_dto(config=_run_tls_config()[1]),
+                                        RunType.FEDERATED_RUN)
 
-    # No stored CA yet (first run): one RUNNING update reports the newly generated CA, right
-    # after STARTED and before the SuperLink itself reports running.
-    assert ws_client.statuses() == ["STARTED", "RUNNING", "RUNNING", "FINISHED"]
+    assert ws_client.statuses() == ["STARTED", "RUNNING", "FINISHED"]
     assert _FakeFlowerRunLifecycle.instances[0].report_running_was_called
     assert manager._flower_lifecycles == {}
 
 
-def test_an_aggregator_run_reports_its_freshly_generated_ca_certificate():
-    ws_client = _RecordingWsClient()
-    manager = make_manager(ws_client)
-
-    manager._start_federated_run_flower(aggregator_run_dto(), RunType.FEDERATED_RUN)
-
-    reports = [m.message for m in ws_client.messages if m.message.ca_certificate]
-    assert len(reports) == 1
-    assert "BEGIN CERTIFICATE" in reports[0].ca_certificate
-    assert "BEGIN PRIVATE KEY" in reports[0].ca_private_key
-
-
-def test_an_aggregator_run_reuses_the_stored_ca_and_does_not_report_it_again(tmp_path):
-    from pyfedappwrap.engine.service.flower import certs
-    cert_pem, key_pem = certs._pem_pair(*certs._self_signed_ca())
-    ws_client = _RecordingWsClient()
-    manager = make_manager(ws_client)
-
-    manager._start_federated_run_flower(aggregator_run_dto(config={
-        "caCertificate": cert_pem, "caPrivateKey": key_pem,
-    }), RunType.FEDERATED_RUN)
-
-    assert [m.message.ca_certificate for m in ws_client.messages if m.message.ca_certificate] == []
-    assert ws_client.statuses() == ["STARTED", "RUNNING", "FINISHED"]
-    ca_path = _FakeFlowerRunLifecycle.instances[0].aggregator_kwargs["ssl_ca_certfile"]
-    assert ca_path.read_text() == cert_pem
-
-
-def test_an_aggregator_run_with_a_stored_ca_passes_tls_cert_paths_to_run_as_aggregator():
-    from pyfedappwrap.engine.service.flower import certs
-    cert_pem, key_pem = certs._pem_pair(*certs._self_signed_ca())
+def test_an_aggregator_run_serves_the_certificates_learning_apis_generated():
+    tls, config = _run_tls_config()
     manager = make_manager(_RecordingWsClient())
 
-    manager._start_federated_run_flower(aggregator_run_dto(config={
-        "caCertificate": cert_pem, "caPrivateKey": key_pem,
-    }), RunType.FEDERATED_RUN)
+    manager._start_federated_run_flower(aggregator_run_dto(config=config), RunType.FEDERATED_RUN)
 
-    lifecycle = _FakeFlowerRunLifecycle.instances[0]
-    assert lifecycle.aggregator_kwargs["ssl_certfile"].name == "server.pem"
-    assert lifecycle.aggregator_kwargs["ssl_keyfile"].name == "server.key"
-    assert lifecycle.aggregator_kwargs["ssl_ca_certfile"].name == "ca.crt"
+    kwargs = _FakeFlowerRunLifecycle.instances[0].aggregator_kwargs
+    assert kwargs["ssl_ca_certfile"].name == "ca.crt"
+    assert kwargs["ssl_ca_certfile"].read_text() == tls.ca_certificate
+    assert kwargs["ssl_certfile"].name == "server.pem"
+    assert kwargs["ssl_certfile"].read_text() == tls.superlink_certificate
+    assert kwargs["ssl_keyfile"].name == "server.key"
 
 
-def test_the_first_aggregator_run_without_a_stored_ca_runs_insecure():
+def test_an_aggregator_run_without_certificates_runs_insecure():
     manager = make_manager(_RecordingWsClient())
 
     manager._start_federated_run_flower(aggregator_run_dto(), RunType.FEDERATED_RUN)
@@ -181,6 +159,32 @@ def test_the_first_aggregator_run_without_a_stored_ca_runs_insecure():
     assert kwargs["ssl_certfile"] is None
     assert kwargs["ssl_keyfile"] is None
     assert kwargs["ssl_ca_certfile"] is None
+
+
+def test_an_aggregator_run_with_incomplete_certificates_fails_without_starting():
+    _, config = _run_tls_config()
+    del config["superlinkPrivateKey"]
+    ws_client = _RecordingWsClient()
+    manager = make_manager(ws_client)
+
+    manager._start_federated_run_flower(aggregator_run_dto(config=config), RunType.FEDERATED_RUN)
+
+    assert ws_client.statuses() == ["STARTED", "ERROR"]
+    assert "Incomplete Flower certificates" in ws_client.messages[-1].message.error
+    assert _FakeFlowerRunLifecycle.instances[0].aggregator_kwargs == {}
+    assert manager._flower_lifecycles == {}
+
+
+def test_an_aggregator_run_with_mismatched_certificates_fails_without_starting():
+    _, config = _run_tls_config()
+    config["caCertificate"] = _run_tls_config()[1]["caCertificate"]
+    ws_client = _RecordingWsClient()
+    manager = make_manager(ws_client)
+
+    manager._start_federated_run_flower(aggregator_run_dto(config=config), RunType.FEDERATED_RUN)
+
+    assert ws_client.statuses() == ["STARTED", "ERROR"]
+    assert "Unusable Flower certificates" in ws_client.messages[-1].message.error
 
 
 def test_an_aggregator_run_that_fails_reports_error_with_the_failure_reason():

@@ -304,24 +304,11 @@ class FederatedWorkerManager(Observer):
                 self._flower_lifecycles[run_id] = lifecycle
 
             if participant.role == FederatedParticipantType.AGGREGATOR.value:
-                cert_dir = Path(f"/tmp/fedrun/{run_id}/certs")
-                leaf_hostnames = ["0.0.0.0", "127.0.0.1"]
-                cfg = run_dto.config
-                own_address = cfg.superlink_address if cfg else None
-                if own_address:
-                    # host[:port] -> the leaf cert's SAN must cover whatever hostname/IP a
-                    # clinic's SuperNode actually dials, or TLS hostname verification fails even
-                    # with the right CA - loopback alone (above) is not enough.
-                    leaf_hostnames.append(own_address.rsplit(":", 1)[0])
-                # The SuperLink only runs TLS with the stored CA this run's clinics were also
-                # given; a newly generated CA is reported up for later runs (see certs.py).
-                tls = flower_certs.prepare_superlink_tls(
-                    cert_dir, leaf_hostnames,
-                    ca_cert_pem=cfg.ca_certificate if cfg else None,
-                    ca_key_pem=cfg.ca_private_key if cfg else None,
-                )
-                if tls.ca_to_report:
-                    reporter.report_ca_certificate(*tls.ca_to_report)
+                tls_files, error = self._superlink_tls_files(run_dto)
+                if error:
+                    self._discard_flower_lifecycle(run_id)
+                    reporter.finish_run(status="ERROR", error=error)
+                    return
                 # Blocks this thread until the run finishes - same shape as FL-Net's own
                 # _start_federated_run_flnet below - so the lifecycle is done by the time we get
                 # here and can be discarded.
@@ -329,9 +316,9 @@ class FederatedWorkerManager(Observer):
                     self._flower_aggregator = lifecycle
                 try:
                     success, error = lifecycle.run_as_aggregator(
-                        ssl_certfile=tls.files.leaf_cert_path if tls.files else None,
-                        ssl_keyfile=tls.files.leaf_key_path if tls.files else None,
-                        ssl_ca_certfile=tls.files.ca_cert_path if tls.files else None,
+                        ssl_certfile=tls_files.leaf_cert_path if tls_files else None,
+                        ssl_keyfile=tls_files.leaf_key_path if tls_files else None,
+                        ssl_ca_certfile=tls_files.ca_cert_path if tls_files else None,
                         report_running=lambda: reporter.update_run(status="RUNNING"),
                     )
                 finally:
@@ -362,7 +349,7 @@ class FederatedWorkerManager(Observer):
                                     if cfg.supernode_auth_private_key_path else None)
                 if root_certificates is not None and auth_private_key is None:
                     # With TLS the platform's SuperLink only admits registered SuperNodes
-                    # (--enable-supernode-auth); without it (first run) there's nothing to do.
+                    # (--enable-supernode-auth); without it (a local run) there's nothing to do.
                     auth_private_key, error = self._register_supernode(run_id)
                     if auth_private_key is None:
                         self._discard_flower_lifecycle(run_id)
@@ -384,6 +371,27 @@ class FederatedWorkerManager(Observer):
             self._discard_flower_lifecycle(run_id)
             logging.exception("Flower run %s crashed: %s", run_id, exc)
             reporter.finish_run(status="ERROR", error=f"{type(exc).__name__}: {exc}")
+
+    @staticmethod
+    def _superlink_tls_files(run_dto: FederatedTestRunCreateDTO) -> tuple[
+            Optional[flower_certs.SuperlinkTlsFiles], Optional[str]]:
+        """The SuperLink's TLS files, written from the CA, leaf and key Learning APIs generated
+        for this run, and an error message when they are incomplete or don't fit together. No
+        TLS material at all (a local run outside a training) runs the SuperLink `--insecure`."""
+        cfg = run_dto.config
+        parts = (cfg.ca_certificate, cfg.superlink_certificate,
+                 cfg.superlink_private_key) if cfg else (None, None, None)
+        if not any(parts):
+            logging.warning("No Flower certificates received; the SuperLink runs without TLS")
+            return None, None
+        if not all(parts):
+            return None, ("Incomplete Flower certificates: the aggregator needs the CA "
+                          "certificate, the SuperLink certificate and its key")
+        try:
+            return flower_certs.write_superlink_tls(
+                Path(f"/tmp/fedrun/{run_dto.id}/certs"), flower_certs.RunTls(*parts)), None
+        except ValueError as exc:
+            return None, f"Unusable Flower certificates: {exc}"
 
     @staticmethod
     def _upload_flower_model(
