@@ -55,7 +55,6 @@ class _FakeFlowerRunLifecycle:
         self.register_error = None
         self.saved_model = None
         self.client_error = None
-        self.stopped = False
         _FakeFlowerRunLifecycle.instances.append(self)
 
     def wait_until_client_done(self):
@@ -133,7 +132,6 @@ def test_a_flower_tagged_aggregator_run_starts_the_superlink_and_reports_finishe
 
     assert ws_client.statuses() == ["STARTED", "RUNNING", "FINISHED"]
     assert _FakeFlowerRunLifecycle.instances[0].report_running_was_called
-    assert manager._flower_lifecycles == {}
 
 
 def test_an_aggregator_run_serves_the_certificates_learning_apis_generated():
@@ -172,7 +170,6 @@ def test_an_aggregator_run_with_incomplete_certificates_fails_without_starting()
     assert ws_client.statuses() == ["STARTED", "ERROR"]
     assert "Incomplete Flower certificates" in ws_client.messages[-1].message.error
     assert _FakeFlowerRunLifecycle.instances[0].aggregator_kwargs == {}
-    assert manager._flower_lifecycles == {}
 
 
 def test_an_aggregator_run_with_mismatched_certificates_fails_without_starting():
@@ -220,7 +217,6 @@ def test_a_flower_tagged_client_run_starts_the_supernode_and_finishes_once_it_is
         "root_certificates": None,
         "auth_private_key": None,
     }]
-    assert 2 not in manager._flower_lifecycles
 
 
 def _client_lifecycle(**attributes):
@@ -245,15 +241,15 @@ def test_a_client_whose_supernode_fails_reports_error(monkeypatch):
     assert finish.error == "flower-supernode exited with code 1"
 
 
-def test_a_client_whose_supernode_was_stopped_reports_nothing_more(monkeypatch):
-    monkeypatch.setattr(federated_worker_manager, "FlowerRunLifecycle",
-                        _client_lifecycle(stopped=True))
+def test_a_finished_flower_run_is_no_longer_an_active_run():
     ws_client = _RecordingWsClient()
     manager = make_manager(ws_client)
 
-    manager._start_federated_run_flower(client_run_dto(), RunType.FEDERATED_RUN)
+    manager._handle_start(client_run_dto().model_dump(by_alias=True),
+                          run_type=RunType.FEDERATED_RUN)
+    _wait_for(lambda: ws_client.statuses()[-1:] == ["FINISHED"])
 
-    assert ws_client.statuses() == ["STARTED", "RUNNING"]
+    _wait_for(lambda: manager._active_runs == {})
 
 
 def test_a_client_run_with_a_provisioned_ca_certificate_writes_it_locally_and_uses_it():
@@ -283,7 +279,6 @@ def test_a_client_run_with_no_provisioned_superlink_address_reports_error():
     assert finish.status == "ERROR"
     assert "superlink_address" in finish.error.lower() or "superlinkaddress" in finish.error.lower() \
         or "SuperLink address" in finish.error
-    assert manager._flower_lifecycles == {}
 
 
 def test_no_flower_app_registered_reports_error():
@@ -381,7 +376,6 @@ def test_a_tls_client_that_is_never_registered_fails_without_starting_its_supern
     assert _FakeFlowerRunLifecycle.instances[0].client_calls == []
     assert ws_client.statuses() == ["STARTED", "ERROR"]
     assert "not registered" in ws_client.messages[-1].message.error
-    assert manager._flower_lifecycles == {}
 
 
 def test_a_client_without_a_ca_certificate_skips_registration():

@@ -51,6 +51,10 @@ DEFAULT_SUPERLINK_PORT = 8000
 DEFAULT_POLL_INTERVAL_SECONDS = 3.0
 # How long a freshly started SuperLink may take to accept connections.
 SUPERLINK_STARTUP_TIMEOUT_SECONDS = 60.0
+# How many `flwr list` calls in a row may fail (a timeout under load, a moment where the
+# SuperLink doesn't answer) before the run counts as failed. The SuperLink process dying ends the
+# run at once regardless - `check_alive` runs before every call.
+MAX_CONSECUTIVE_STATUS_ERRORS = 5
 # How long a SuperNode keeps trying to (re)connect before it exits (`--max-wait-time`) - covers
 # the aggregator's SuperLink still starting up, and is how long a clinic's attempt outlives the
 # end of the run.
@@ -150,19 +154,7 @@ class FlowerRunLifecycle:
             console_print(CONSOLE_SOURCE, f"Flower run {flower_run_id} submitted "
                                           f"({self.flower_app.app_dir})")
 
-            status_dict = {}
-            last_status = None
-            while True:
-                self._supervisor.check_alive()
-                status_dict = self.cli.list_run(federation, flower_run_id)
-                status = status_dict.get("status")
-                if status != last_status:
-                    console_print(CONSOLE_SOURCE, f"Flower run {flower_run_id}: {status}")
-                    last_status = status
-                if status_is_finished(status):
-                    break
-                time.sleep(poll_interval)
-
+            status_dict = self._poll_until_finished(federation, flower_run_id, poll_interval)
             self._print_server_app_log(federation, flower_run_id)
             if not status_is_successful(status_dict.get("status")):
                 return False, status_dict.get("status-details") or status_dict.get("status")
@@ -175,6 +167,33 @@ class FlowerRunLifecycle:
         finally:
             self._federation = None
             self._supervisor.stop()
+
+    def _poll_until_finished(self, federation: str, flower_run_id: str,
+                             poll_interval: float) -> dict:
+        """Polls `flwr list` until the run is finished and returns its last status. A few failed
+        polls in a row are ridden out; the SuperLink process dying ends it at once."""
+        last_status = None
+        status_errors = 0
+        while True:
+            self._supervisor.check_alive()
+            try:
+                status_dict = self.cli.list_run(federation, flower_run_id)
+            except FlowerCliError as exc:
+                status_errors += 1
+                if status_errors >= MAX_CONSECUTIVE_STATUS_ERRORS:
+                    raise
+                logging.warning("Asking for the status of Flower run %s failed (%d of %d): %s",
+                                flower_run_id, status_errors, MAX_CONSECUTIVE_STATUS_ERRORS, exc)
+                time.sleep(poll_interval)
+                continue
+            status_errors = 0
+            status = status_dict.get("status")
+            if status != last_status:
+                console_print(CONSOLE_SOURCE, f"Flower run {flower_run_id}: {status}")
+                last_status = status
+            if status_is_finished(status):
+                return status_dict
+            time.sleep(poll_interval)
 
     def _print_server_app_log(self, federation: str, flower_run_id: str) -> None:
         """Copies the finished run's ServerApp log (strategy, rounds, results) into the console

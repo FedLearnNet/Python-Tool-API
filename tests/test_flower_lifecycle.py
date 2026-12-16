@@ -183,6 +183,34 @@ def test_run_as_aggregator_submits_the_run_and_polls_until_finished(monkeypatch)
     assert lc.cli.list_run.call_args_list == [call("flnet-local", "777")] * 3
 
 
+def test_run_as_aggregator_rides_out_a_few_failed_status_polls(monkeypatch):
+    monkeypatch.setattr(lifecycle_module.time, "sleep", Mock())
+    lc = FlowerRunLifecycle(FlowerApp(), cli=Mock())
+    lc.cli.run.return_value = "1"
+    flaky = [FlowerCliError("flwr list timed out")] * (
+        lifecycle_module.MAX_CONSECUTIVE_STATUS_ERRORS - 1)
+    lc.cli.list_run.side_effect = [*flaky, {"status": "running"}, *flaky,
+                                   {"status": "finished:completed"}]
+
+    success, error = lc.run_as_aggregator()
+
+    assert (success, error) == (True, None)
+
+
+def test_run_as_aggregator_fails_once_status_polls_keep_failing(monkeypatch):
+    monkeypatch.setattr(lifecycle_module.time, "sleep", Mock())
+    lc = FlowerRunLifecycle(FlowerApp(), cli=Mock())
+    lc.cli.run.return_value = "1"
+    lc.cli.list_run.side_effect = FlowerCliError("Connection to the SuperLink is unavailable")
+
+    success, error = lc.run_as_aggregator()
+
+    assert success is False
+    assert error == "Connection to the SuperLink is unavailable"
+    assert lc.cli.list_run.call_count == lifecycle_module.MAX_CONSECUTIVE_STATUS_ERRORS
+    assert FakeSupervisor.instances[0].stopped
+
+
 def test_run_as_aggregator_reports_failure_with_the_status_details():
     lc = FlowerRunLifecycle(FlowerApp(), cli=Mock())
     lc.cli.run.return_value = "1"

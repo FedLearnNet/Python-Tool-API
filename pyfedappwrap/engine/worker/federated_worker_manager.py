@@ -60,7 +60,6 @@ class FederatedWorkerManager(Observer):
         self.available_flower_app: Optional[FlowerApp] = None
         self._aggregators: dict[str, AppAggregator] = {}
         self._active_runs: dict[int, threading.Thread] = {}
-        self._flower_lifecycles: dict[int, FlowerRunLifecycle] = {}
         # Aggregator container: the lifecycle running this run's SuperLink, which registers the
         # clinics' SuperNode keys. Clinic container: its own registration requests in flight.
         self._flower_aggregator: Optional[FlowerRunLifecycle] = None
@@ -277,10 +276,6 @@ class FederatedWorkerManager(Observer):
         )
         return config
 
-    def _discard_flower_lifecycle(self, run_id: int) -> None:
-        with self._lock:
-            self._flower_lifecycles.pop(run_id, None)
-
     def _start_federated_run_flower(self, run_dto: FederatedTestRunCreateDTO, run_type: Any,
                                     upload_client=None) -> None:
         upload_client = upload_client or self.upload_client
@@ -300,18 +295,14 @@ class FederatedWorkerManager(Observer):
 
             participant = run_dto.participants[0]
             lifecycle = FlowerRunLifecycle(self.available_flower_app)
-            with self._lock:
-                self._flower_lifecycles[run_id] = lifecycle
 
             if participant.role == FederatedParticipantType.AGGREGATOR.value:
                 tls_files, error = self._superlink_tls_files(run_dto)
                 if error:
-                    self._discard_flower_lifecycle(run_id)
                     reporter.finish_run(status="ERROR", error=error)
                     return
                 # Blocks this thread until the run finishes - same shape as FL-Net's own
-                # _start_federated_run_flnet below - so the lifecycle is done by the time we get
-                # here and can be discarded.
+                # _start_federated_run_flnet below.
                 with self._lock:
                     self._flower_aggregator = lifecycle
                 try:
@@ -324,7 +315,6 @@ class FederatedWorkerManager(Observer):
                 finally:
                     with self._lock:
                         self._flower_aggregator = None
-                self._discard_flower_lifecycle(run_id)
                 if success:
                     error = self._upload_flower_model(lifecycle, upload_client, run_id)
                     success = error is None
@@ -332,7 +322,6 @@ class FederatedWorkerManager(Observer):
             else:
                 cfg = run_dto.config
                 if not cfg or not cfg.superlink_address:
-                    self._discard_flower_lifecycle(run_id)
                     reporter.finish_run(
                         status="ERROR",
                         error="No SuperLink address provisioned for this Flower client (see "
@@ -352,7 +341,6 @@ class FederatedWorkerManager(Observer):
                     # (--enable-supernode-auth); without it (a local run) there's nothing to do.
                     auth_private_key, error = self._register_supernode(run_id)
                     if auth_private_key is None:
-                        self._discard_flower_lifecycle(run_id)
                         reporter.finish_run(status="ERROR", error=error)
                         return
                 lifecycle.start_as_client(
@@ -364,13 +352,13 @@ class FederatedWorkerManager(Observer):
                 # Blocks this thread until the run is over, like the aggregator branch above:
                 # the SuperNode exits once the platform's SuperLink went away for good.
                 error = lifecycle.wait_until_client_done()
-                self._discard_flower_lifecycle(run_id)
-                if not lifecycle.stopped:
-                    reporter.finish_run(status="ERROR" if error else "FINISHED", error=error)
+                reporter.finish_run(status="ERROR" if error else "FINISHED", error=error)
         except Exception as exc:
-            self._discard_flower_lifecycle(run_id)
             logging.exception("Flower run %s crashed: %s", run_id, exc)
             reporter.finish_run(status="ERROR", error=f"{type(exc).__name__}: {exc}")
+        finally:
+            with self._lock:
+                self._active_runs.pop(run_id, None)
 
     @staticmethod
     def _superlink_tls_files(run_dto: FederatedTestRunCreateDTO) -> tuple[
@@ -431,17 +419,25 @@ class FederatedWorkerManager(Observer):
             while time.monotonic() < deadline:
                 self.ws_client.send(SendFlowerSupernodeKeyDTO(message=FlowerSupernodeKeyDTO(
                     request_id=request_id, public_key=keypair.public_key)))
-                if answered.wait(SUPERNODE_REGISTRATION_RETRY_SECONDS):
-                    if answer[0].success:
-                        logging.info("SuperNode of run %s is registered with the platform", run_id)
-                        return keypair.private_key_path, None
-                    # Usually "SuperLink not running yet" - wait for the next round.
-                    last_error = answer[0].error or "registration refused"
-                    logging.info("SuperNode registration of run %s not done yet: %s",
-                                 run_id, last_error)
-                    answered.clear()
+                if not answered.wait(SUPERNODE_REGISTRATION_RETRY_SECONDS):
+                    continue
+                # Every retry reuses the request id, so answers to earlier sends can still
+                # arrive: take the latest one and reset both together, under the lock that
+                # `_on_supernode_registered` fills them under.
+                with self._lock:
+                    latest = answer[-1] if answer else None
                     answer.clear()
-                    time.sleep(SUPERNODE_REGISTRATION_RETRY_SECONDS)
+                    answered.clear()
+                if latest is None:
+                    continue
+                if latest.success:
+                    logging.info("SuperNode of run %s is registered with the platform", run_id)
+                    return keypair.private_key_path, None
+                # Usually "SuperLink not running yet" - wait for the next round.
+                last_error = latest.error or "registration refused"
+                logging.info("SuperNode registration of run %s not done yet: %s",
+                             run_id, last_error)
+                time.sleep(SUPERNODE_REGISTRATION_RETRY_SECONDS)
         finally:
             with self._lock:
                 self._pending_registrations.pop(request_id, None)
@@ -458,11 +454,11 @@ class FederatedWorkerManager(Observer):
             return
         with self._lock:
             pending = self._pending_registrations.get(answer.request_id)
-        if pending is None:
-            return
-        answered, answers = pending
-        answers[:] = [answer]
-        answered.set()
+            if pending is None:
+                return
+            answered, answers = pending
+            answers[:] = [answer]
+            answered.set()
 
     def _on_supernode_key(self, message: Any) -> None:
         """Aggregator: registers a clinic's SuperNode key with this run's SuperLink and answers.
