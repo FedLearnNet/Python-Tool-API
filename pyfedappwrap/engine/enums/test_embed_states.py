@@ -28,6 +28,12 @@ class WebsocketMessageTypes(Enum):
     FINISH_FEDERATED_RUN = "FINISH_FEDERATED_RUN"
     FEDERATED_PARTICIPANT_UPDATE = "FEDERATED_PARTICIPANT_UPDATE"
     FEDERATED_ROUND_MESSAGE = "FEDERATED_ROUND_MESSAGE"
+    # Flower: a clinic's SuperNode key goes to the platform's aggregator app, the answer comes
+    # back matched by its requestId. FLOWER_RUN_ENDED tells a clinic's app that the platform's
+    # aggregator finished the run.
+    FLOWER_SUPERNODE_KEY = "FLOWER_SUPERNODE_KEY"
+    FLOWER_SUPERNODE_REGISTERED = "FLOWER_SUPERNODE_REGISTERED"
+    FLOWER_RUN_ENDED = "FLOWER_RUN_ENDED"
 
     SEND_MODEL = "SEND_MODEL"
     SERVER_ERROR = "SERVER_ERROR"
