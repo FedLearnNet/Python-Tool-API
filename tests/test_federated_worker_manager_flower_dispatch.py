@@ -152,10 +152,10 @@ def test_an_aggregator_run_serves_the_certificates_learning_apis_generated():
     assert kwargs["ssl_keyfile"].name == "server.key"
 
 
-def test_an_aggregator_run_without_certificates_runs_insecure():
+def test_a_test_run_aggregator_without_certificates_runs_insecure():
     manager = make_manager(_RecordingWsClient())
 
-    manager._start_federated_run_flower(aggregator_run_dto(), RunType.FEDERATED_RUN)
+    manager._start_federated_run_flower(aggregator_run_dto(), RunType.FEDERATED_TEST_RUN)
 
     kwargs = _FakeFlowerRunLifecycle.instances[0].aggregator_kwargs
     assert kwargs["ssl_certfile"] is None
@@ -201,7 +201,7 @@ def test_an_aggregator_run_that_fails_reports_error_with_the_failure_reason():
     import pyfedappwrap.engine.worker.federated_worker_manager as m
     m.FlowerRunLifecycle = failing_init
 
-    manager._start_federated_run_flower(aggregator_run_dto(), RunType.FEDERATED_RUN)
+    manager._start_federated_run_flower(aggregator_run_dto(), RunType.FEDERATED_TEST_RUN)
 
     finish = ws_client.messages[-1].message
     assert finish.status == "ERROR"
@@ -212,7 +212,7 @@ def test_a_flower_tagged_client_run_starts_the_supernode_and_finishes_once_it_is
     ws_client = _RecordingWsClient()
     manager = make_manager(ws_client)
 
-    manager._start_federated_run_flower(client_run_dto(), RunType.FEDERATED_RUN)
+    manager._start_federated_run_flower(client_run_dto(), RunType.FEDERATED_TEST_RUN)
 
     assert ws_client.statuses() == ["STARTED", "RUNNING", "FINISHED"]
     lifecycle = _FakeFlowerRunLifecycle.instances[0]
@@ -238,7 +238,7 @@ def test_a_client_whose_supernode_fails_reports_error(monkeypatch):
     ws_client = _RecordingWsClient()
     manager = make_manager(ws_client)
 
-    manager._start_federated_run_flower(client_run_dto(), RunType.FEDERATED_RUN)
+    manager._start_federated_run_flower(client_run_dto(), RunType.FEDERATED_TEST_RUN)
 
     finish = ws_client.messages[-1].message
     assert finish.status == "ERROR"
@@ -275,7 +275,7 @@ def test_a_client_run_is_reachable_for_the_end_of_the_run_only_while_it_runs(mon
             return None
     monkeypatch.setattr(federated_worker_manager, "FlowerRunLifecycle", Recording)
 
-    manager._start_federated_run_flower(client_run_dto(), RunType.FEDERATED_RUN)
+    manager._start_federated_run_flower(client_run_dto(), RunType.FEDERATED_TEST_RUN)
 
     assert seen == [_FakeFlowerRunLifecycle.instances[0]]
     assert manager._flower_client is None
@@ -286,7 +286,7 @@ def test_a_finished_flower_run_is_no_longer_an_active_run():
     manager = make_manager(ws_client)
 
     manager._handle_start(client_run_dto().model_dump(by_alias=True),
-                          run_type=RunType.FEDERATED_RUN)
+                          run_type=RunType.FEDERATED_TEST_RUN)
     _wait_for(lambda: ws_client.statuses()[-1:] == ["FINISHED"])
 
     _wait_for(lambda: manager._active_runs == {})
@@ -418,16 +418,39 @@ def test_a_tls_client_that_is_never_registered_fails_without_starting_its_supern
     assert "not registered" in ws_client.messages[-1].message.error
 
 
-def test_a_client_without_a_ca_certificate_skips_registration():
-    """First run on a fresh platform: no CA yet, so the SuperLink runs insecure without auth."""
+def test_a_test_run_client_without_a_ca_certificate_skips_registration():
+    """A test run without certificates: its SuperLink runs insecure, without SuperNode auth."""
+    ws_client = _RecordingWsClient()
+    manager = make_manager(ws_client)
+
+    manager._start_federated_run_flower(client_run_dto(), RunType.FEDERATED_TEST_RUN)
+
+    assert ws_client.of_type(WebsocketMessageTypes.FLOWER_SUPERNODE_KEY) == []
+    [call] = _FakeFlowerRunLifecycle.instances[0].client_calls
+    assert call["auth_private_key"] is None
+
+
+def test_a_training_aggregator_without_certificates_fails_without_starting():
+    ws_client = _RecordingWsClient()
+    manager = make_manager(ws_client)
+
+    manager._start_federated_run_flower(aggregator_run_dto(), RunType.FEDERATED_RUN)
+
+    assert _FakeFlowerRunLifecycle.instances == []
+    assert ws_client.statuses() == ["STARTED", "ERROR"]
+    assert "No Flower certificates for this training" in ws_client.messages[-1].message.error
+
+
+def test_a_training_client_without_a_ca_certificate_fails_without_starting():
     ws_client = _RecordingWsClient()
     manager = make_manager(ws_client)
 
     manager._start_federated_run_flower(client_run_dto(), RunType.FEDERATED_RUN)
 
+    assert _FakeFlowerRunLifecycle.instances == []
     assert ws_client.of_type(WebsocketMessageTypes.FLOWER_SUPERNODE_KEY) == []
-    [call] = _FakeFlowerRunLifecycle.instances[0].client_calls
-    assert call["auth_private_key"] is None
+    assert ws_client.statuses() == ["STARTED", "ERROR"]
+    assert "No CA certificate for the platform's SuperLink" in ws_client.messages[-1].message.error
 
 
 def _wait_for(predicate, timeout=5.0):
@@ -499,7 +522,7 @@ def test_the_aggregator_uploads_the_saved_model_before_reporting_finished(monkey
     manager = make_manager()
     upload_client = _RecordingUploadClient()
 
-    manager._start_federated_run_flower(aggregator_run_dto(), RunType.FEDERATED_RUN, upload_client)
+    manager._start_federated_run_flower(aggregator_run_dto(), RunType.FEDERATED_TEST_RUN, upload_client)
 
     assert upload_client.uploads == [{"run_id": 1, "name": "final_model.npz", "file_path": str(model)}]
     assert manager.ws_client.statuses()[-1] == "FINISHED"
@@ -510,7 +533,7 @@ def test_a_failed_model_upload_fails_the_aggregator_run(monkeypatch, tmp_path):
     monkeypatch.setattr(federated_worker_manager, "FlowerRunLifecycle", _aggregator_saving(model))
     manager = make_manager()
 
-    manager._start_federated_run_flower(aggregator_run_dto(), RunType.FEDERATED_RUN,
+    manager._start_federated_run_flower(aggregator_run_dto(), RunType.FEDERATED_TEST_RUN,
                                         _RecordingUploadClient(error=ConnectionError("refused")))
 
     finish = manager.ws_client.messages[-1].message
@@ -522,7 +545,7 @@ def test_an_aggregator_run_without_a_saved_model_uploads_nothing():
     manager = make_manager()
     upload_client = _RecordingUploadClient()
 
-    manager._start_federated_run_flower(aggregator_run_dto(), RunType.FEDERATED_RUN, upload_client)
+    manager._start_federated_run_flower(aggregator_run_dto(), RunType.FEDERATED_TEST_RUN, upload_client)
 
     assert upload_client.uploads == []
     assert manager.ws_client.statuses()[-1] == "FINISHED"

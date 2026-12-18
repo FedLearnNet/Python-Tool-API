@@ -101,7 +101,8 @@ def test_run_as_aggregator_starts_superlink_insecure_without_supernode_auth_by_d
     assert error is None
     supervisor = FakeSupervisor.instances[0]
     assert supervisor.binary == "flower-superlink"
-    assert supervisor.args == ["--insecure", "--host", "0.0.0.0", "--port", "9000"]
+    assert supervisor.args == ["--insecure", "--host", "0.0.0.0", "--port", "9000",
+                               "--disable-runtime-dependency-installation"]
     assert supervisor.started
     assert supervisor.stopped
 
@@ -124,8 +125,9 @@ def test_run_as_aggregator_uses_tls_flags_when_all_three_cert_paths_are_given(fa
         "--ssl-keyfile", "/certs/server.key",
         "--ssl-ca-certfile", "/certs/ca.crt",
         "--host", "0.0.0.0", "--port", "9000",
-        # With TLS, only registered SuperNodes may connect (Task 5).
+        # With TLS, only registered SuperNodes may connect.
         "--enable-supernode-auth",
+        "--disable-runtime-dependency-installation",
     ]
     # The loopback flwr run/list control calls need root-certificates too once TLS is enabled -
     # confirmed empirically (see federation_config.py's module docstring).
@@ -140,7 +142,8 @@ def test_run_as_aggregator_falls_back_to_insecure_when_only_some_cert_paths_are_
     lc.run_as_aggregator(ssl_certfile=Path("/certs/server.pem"))
 
     default_port = str(lifecycle_module.DEFAULT_SUPERLINK_PORT)
-    assert FakeSupervisor.instances[0].args == ["--insecure", "--host", "0.0.0.0", "--port", default_port]
+    assert FakeSupervisor.instances[0].args == ["--insecure", "--host", "0.0.0.0", "--port", default_port,
+                                                "--disable-runtime-dependency-installation"]
     assert fake_federation_config == [None]
 
 

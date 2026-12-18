@@ -286,6 +286,8 @@ class FederatedWorkerManager(Observer):
         run_id = run_dto.id
         reporter = FederatedStatusReporter(self.ws_client, run_id, run_type=RunType.FEDERATED_RUN)
         reporter.update_run(status="STARTED", current_round=0)
+        # Without TLS there is no SuperNode authentication either: only a test run may go without.
+        insecure_allowed = self._is_test_run(run_type)
         try:
             if self.available_flower_app is None:
                 error = "No Flower app registered"
@@ -294,9 +296,9 @@ class FederatedWorkerManager(Observer):
                          f"{len(run_dto.participants)}")
             elif run_dto.participants[0].role == FederatedParticipantType.AGGREGATOR.value:
                 error = self._run_flower_aggregator(
-                    run_dto, reporter, upload_client or self.upload_client)
+                    run_dto, reporter, upload_client or self.upload_client, insecure_allowed)
             else:
-                error = self._run_flower_client(run_dto, reporter)
+                error = self._run_flower_client(run_dto, reporter, insecure_allowed)
             reporter.finish_run(status="ERROR" if error else "FINISHED", error=error)
         except Exception as exc:
             logging.exception("Flower run %s crashed: %s", run_id, exc)
@@ -306,10 +308,11 @@ class FederatedWorkerManager(Observer):
                 self._active_runs.pop(run_id, None)
 
     def _run_flower_aggregator(self, run_dto: FederatedTestRunCreateDTO,
-                               reporter: FederatedStatusReporter, upload_client) -> Optional[str]:
+                               reporter: FederatedStatusReporter, upload_client,
+                               insecure_allowed: bool) -> Optional[str]:
         """Runs the SuperLink until the Flower run is over and uploads its model. The error, or
         None on success."""
-        tls_files, error = self._superlink_tls_files(run_dto)
+        tls_files, error = self._superlink_tls_files(run_dto, insecure_allowed)
         if error:
             return error
         lifecycle = FlowerRunLifecycle(self.available_flower_app)
@@ -330,7 +333,8 @@ class FederatedWorkerManager(Observer):
         return self._upload_flower_model(lifecycle, upload_client, run_dto.id)
 
     def _run_flower_client(self, run_dto: FederatedTestRunCreateDTO,
-                           reporter: FederatedStatusReporter) -> Optional[str]:
+                           reporter: FederatedStatusReporter,
+                           insecure_allowed: bool) -> Optional[str]:
         """Runs the SuperNode until the platform ends the run. The error, or None on success."""
         run_id = run_dto.id
         cfg = run_dto.config
@@ -343,6 +347,9 @@ class FederatedWorkerManager(Observer):
                 Path(f"/tmp/fedrun/{run_id}/certs"), cfg.ca_certificate)
         elif cfg.superlink_root_certificates_path:
             root_certificates = Path(cfg.superlink_root_certificates_path)
+        elif not insecure_allowed:
+            return ("No CA certificate for the platform's SuperLink: a training's SuperNode only "
+                    "connects with TLS")
         auth_private_key = (Path(cfg.supernode_auth_private_key_path)
                             if cfg.supernode_auth_private_key_path else None)
         if root_certificates is not None and auth_private_key is None:
@@ -368,15 +375,18 @@ class FederatedWorkerManager(Observer):
                 self._flower_client = None
 
     @staticmethod
-    def _superlink_tls_files(run_dto: FederatedTestRunCreateDTO) -> tuple[
+    def _superlink_tls_files(run_dto: FederatedTestRunCreateDTO, insecure_allowed: bool) -> tuple[
             Optional[flower_certs.SuperlinkTlsFiles], Optional[str]]:
         """The SuperLink's TLS files, written from the CA, leaf and key Learning APIs generated
         for this run, and an error message when they are incomplete or don't fit together. No
-        TLS material at all (a local run outside a training) runs the SuperLink `--insecure`."""
+        TLS material at all runs the SuperLink `--insecure`, which only a test run may."""
         cfg = run_dto.config
         parts = (cfg.ca_certificate, cfg.superlink_certificate,
                  cfg.superlink_private_key) if cfg else (None, None, None)
         if not any(parts):
+            if not insecure_allowed:
+                return None, ("No Flower certificates for this training: its SuperLink only runs "
+                              "with TLS and SuperNode authentication")
             logging.warning("No Flower certificates received; the SuperLink runs without TLS")
             return None, None
         if not all(parts):

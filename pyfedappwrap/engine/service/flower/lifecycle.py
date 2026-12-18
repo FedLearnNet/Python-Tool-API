@@ -125,6 +125,8 @@ class FlowerRunLifecycle:
             args = ["--insecure", "--host", "0.0.0.0", "--port", str(port)]
         if enable_supernode_auth:
             args.append("--enable-supernode-auth")
+        # The app's dependencies are in the image; installing them at run time needs internet.
+        args.append("--disable-runtime-dependency-installation")
         model_dir = Path(system_settings.model_dir).resolve()
         model_dir.mkdir(parents=True, exist_ok=True)
         self._saved_model_path = None
