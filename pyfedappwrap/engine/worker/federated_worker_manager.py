@@ -61,8 +61,10 @@ class FederatedWorkerManager(Observer):
         self._aggregators: dict[str, AppAggregator] = {}
         self._active_runs: dict[int, threading.Thread] = {}
         # Aggregator container: the lifecycle running this run's SuperLink, which registers the
-        # clinics' SuperNode keys. Clinic container: its own registration requests in flight.
+        # clinics' SuperNode keys. Clinic container: the lifecycle running its SuperNode, which
+        # the platform's FLOWER_RUN_ENDED ends, and its registration requests in flight.
         self._flower_aggregator: Optional[FlowerRunLifecycle] = None
+        self._flower_client: Optional[FlowerRunLifecycle] = None
         self._pending_registrations: dict[str, tuple[threading.Event, list]] = {}
         self._lock = threading.Lock()
         self._serializer = FLNetSerializer()
@@ -82,12 +84,15 @@ class FederatedWorkerManager(Observer):
         event_type = getattr(event, "type", None)
         if event_type is None:
             return
-        if WebsocketMessageTypes.FLOWER_SUPERNODE_KEY.equals(event_type):
-            self._on_supernode_key(getattr(event, "message", None))
-            return
-        if WebsocketMessageTypes.FLOWER_SUPERNODE_REGISTERED.equals(event_type):
-            self._on_supernode_registered(getattr(event, "message", None))
-            return
+        flower_handlers = {
+            WebsocketMessageTypes.FLOWER_SUPERNODE_KEY: self._on_supernode_key,
+            WebsocketMessageTypes.FLOWER_SUPERNODE_REGISTERED: self._on_supernode_registered,
+            WebsocketMessageTypes.FLOWER_RUN_ENDED: self._on_flower_run_ended,
+        }
+        for message_type, handle in flower_handlers.items():
+            if message_type.equals(event_type):
+                handle(getattr(event, "message", None))
+                return
         if not (
                 WebsocketMessageTypes.START_FEDERATED_RUN.equals(event_type)
                 or WebsocketMessageTypes.START_FEDERATED_TEST_RUN.equals(event_type)
@@ -278,87 +283,89 @@ class FederatedWorkerManager(Observer):
 
     def _start_federated_run_flower(self, run_dto: FederatedTestRunCreateDTO, run_type: Any,
                                     upload_client=None) -> None:
-        upload_client = upload_client or self.upload_client
         run_id = run_dto.id
         reporter = FederatedStatusReporter(self.ws_client, run_id, run_type=RunType.FEDERATED_RUN)
         reporter.update_run(status="STARTED", current_round=0)
         try:
             if self.available_flower_app is None:
-                reporter.finish_run(status="ERROR", error="No Flower app registered")
-                return
-            if len(run_dto.participants) != 1:
-                reporter.finish_run(
-                    status="ERROR",
-                    error=f"A Flower run expects exactly one participant per container, got {len(run_dto.participants)}",
-                )
-                return
-
-            participant = run_dto.participants[0]
-            lifecycle = FlowerRunLifecycle(self.available_flower_app)
-
-            if participant.role == FederatedParticipantType.AGGREGATOR.value:
-                tls_files, error = self._superlink_tls_files(run_dto)
-                if error:
-                    reporter.finish_run(status="ERROR", error=error)
-                    return
-                # Blocks this thread until the run finishes - same shape as FL-Net's own
-                # _start_federated_run_flnet below.
-                with self._lock:
-                    self._flower_aggregator = lifecycle
-                try:
-                    success, error = lifecycle.run_as_aggregator(
-                        ssl_certfile=tls_files.leaf_cert_path if tls_files else None,
-                        ssl_keyfile=tls_files.leaf_key_path if tls_files else None,
-                        ssl_ca_certfile=tls_files.ca_cert_path if tls_files else None,
-                        report_running=lambda: reporter.update_run(status="RUNNING"),
-                    )
-                finally:
-                    with self._lock:
-                        self._flower_aggregator = None
-                if success:
-                    error = self._upload_flower_model(lifecycle, upload_client, run_id)
-                    success = error is None
-                reporter.finish_run(status="FINISHED" if success else "ERROR", error=error)
+                error = "No Flower app registered"
+            elif len(run_dto.participants) != 1:
+                error = ("A Flower run expects exactly one participant per container, got "
+                         f"{len(run_dto.participants)}")
+            elif run_dto.participants[0].role == FederatedParticipantType.AGGREGATOR.value:
+                error = self._run_flower_aggregator(
+                    run_dto, reporter, upload_client or self.upload_client)
             else:
-                cfg = run_dto.config
-                if not cfg or not cfg.superlink_address:
-                    reporter.finish_run(
-                        status="ERROR",
-                        error="No SuperLink address provisioned for this Flower client (see "
-                              "FederatedRunConfigDTO.superlink_address)",
-                    )
-                    return
-                root_certificates = None
-                if cfg.ca_certificate:
-                    root_certificates = flower_certs.write_ca_certificate(
-                        Path(f"/tmp/fedrun/{run_id}/certs"), cfg.ca_certificate)
-                elif cfg.superlink_root_certificates_path:
-                    root_certificates = Path(cfg.superlink_root_certificates_path)
-                auth_private_key = (Path(cfg.supernode_auth_private_key_path)
-                                    if cfg.supernode_auth_private_key_path else None)
-                if root_certificates is not None and auth_private_key is None:
-                    # With TLS the platform's SuperLink only admits registered SuperNodes
-                    # (--enable-supernode-auth); without it (a local run) there's nothing to do.
-                    auth_private_key, error = self._register_supernode(run_id)
-                    if auth_private_key is None:
-                        reporter.finish_run(status="ERROR", error=error)
-                        return
-                lifecycle.start_as_client(
-                    superlink_address=cfg.superlink_address,
-                    root_certificates=root_certificates,
-                    auth_private_key=auth_private_key,
-                )
-                reporter.update_run(status="RUNNING")
-                # Blocks this thread until the run is over, like the aggregator branch above:
-                # the SuperNode exits once the platform's SuperLink went away for good.
-                error = lifecycle.wait_until_client_done()
-                reporter.finish_run(status="ERROR" if error else "FINISHED", error=error)
+                error = self._run_flower_client(run_dto, reporter)
+            reporter.finish_run(status="ERROR" if error else "FINISHED", error=error)
         except Exception as exc:
             logging.exception("Flower run %s crashed: %s", run_id, exc)
             reporter.finish_run(status="ERROR", error=f"{type(exc).__name__}: {exc}")
         finally:
             with self._lock:
                 self._active_runs.pop(run_id, None)
+
+    def _run_flower_aggregator(self, run_dto: FederatedTestRunCreateDTO,
+                               reporter: FederatedStatusReporter, upload_client) -> Optional[str]:
+        """Runs the SuperLink until the Flower run is over and uploads its model. The error, or
+        None on success."""
+        tls_files, error = self._superlink_tls_files(run_dto)
+        if error:
+            return error
+        lifecycle = FlowerRunLifecycle(self.available_flower_app)
+        with self._lock:
+            self._flower_aggregator = lifecycle
+        try:
+            success, error = lifecycle.run_as_aggregator(
+                ssl_certfile=tls_files.leaf_cert_path if tls_files else None,
+                ssl_keyfile=tls_files.leaf_key_path if tls_files else None,
+                ssl_ca_certfile=tls_files.ca_cert_path if tls_files else None,
+                report_running=lambda: reporter.update_run(status="RUNNING"),
+            )
+        finally:
+            with self._lock:
+                self._flower_aggregator = None
+        if not success:
+            return error
+        return self._upload_flower_model(lifecycle, upload_client, run_dto.id)
+
+    def _run_flower_client(self, run_dto: FederatedTestRunCreateDTO,
+                           reporter: FederatedStatusReporter) -> Optional[str]:
+        """Runs the SuperNode until the platform ends the run. The error, or None on success."""
+        run_id = run_dto.id
+        cfg = run_dto.config
+        if not cfg or not cfg.superlink_address:
+            return ("No SuperLink address provisioned for this Flower client (see "
+                    "FederatedRunConfigDTO.superlink_address)")
+        root_certificates = None
+        if cfg.ca_certificate:
+            root_certificates = flower_certs.write_ca_certificate(
+                Path(f"/tmp/fedrun/{run_id}/certs"), cfg.ca_certificate)
+        elif cfg.superlink_root_certificates_path:
+            root_certificates = Path(cfg.superlink_root_certificates_path)
+        auth_private_key = (Path(cfg.supernode_auth_private_key_path)
+                            if cfg.supernode_auth_private_key_path else None)
+        if root_certificates is not None and auth_private_key is None:
+            # With TLS the platform's SuperLink only admits registered SuperNodes
+            # (--enable-supernode-auth); without it (a local run) there's nothing to do.
+            auth_private_key, error = self._register_supernode(run_id)
+            if auth_private_key is None:
+                return error
+        lifecycle = FlowerRunLifecycle(self.available_flower_app)
+        with self._lock:
+            self._flower_client = lifecycle
+        try:
+            lifecycle.start_as_client(
+                superlink_address=cfg.superlink_address,
+                root_certificates=root_certificates,
+                auth_private_key=auth_private_key,
+            )
+            reporter.update_run(status="RUNNING")
+            # Blocks this thread until the platform ends the run or the SuperNode fails.
+            return lifecycle.wait_until_client_done()
+        finally:
+            with self._lock:
+                self._flower_client = None
 
     @staticmethod
     def _superlink_tls_files(run_dto: FederatedTestRunCreateDTO) -> tuple[
@@ -443,6 +450,15 @@ class FederatedWorkerManager(Observer):
                 self._pending_registrations.pop(request_id, None)
         return None, (f"SuperNode was not registered with the platform within "
                       f"{SUPERNODE_REGISTRATION_TIMEOUT_SECONDS:.0f}s: {last_error}")
+
+    def _on_flower_run_ended(self, _message: Any) -> None:
+        """Clinic: the platform's aggregator finished the run this container's SuperNode is in."""
+        with self._lock:
+            lifecycle = self._flower_client
+        if lifecycle is None:
+            logging.info("Ignoring the end of a Flower run, no SuperNode runs in this container")
+            return
+        lifecycle.end_client_run()
 
     def _on_supernode_registered(self, message: Any) -> None:
         """Clinic: the aggregator's answer to one of our registration requests."""

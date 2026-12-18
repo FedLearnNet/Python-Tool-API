@@ -550,92 +550,91 @@ def test_the_supernode_runs_through_the_wrapper_that_ends_it():
     assert supervisor.watch_for == (JOINED, GAVE_UP, LOST, CRASHED)
 
 
-def test_a_supernode_that_joined_and_then_gave_up_reconnecting_finished_its_run():
-    lc, supervisor = _client(seen={JOINED, GAVE_UP}, alive=False)
+def test_a_supernode_ends_its_run_when_the_platform_reports_the_end():
+    lc, supervisor = _client(seen={JOINED}, alive=True)
+    lc.end_client_run()
 
     assert lc.wait_until_client_done(poll_interval=0, exit_grace=0) is None
-    assert not supervisor.stopped
+    assert supervisor.stopped
 
 
-def test_a_supernode_that_joined_and_then_lost_the_superlink_at_once_finished_its_run():
-    """Behind a proxy (Docker's port publishing) a SuperLink that is gone ends in a TLS error,
-    which Flower doesn't retry - no "Giving up reconnection" line, only the wrapper's."""
+def test_a_running_supernode_is_waited_for_until_the_platform_reports_the_end():
+    lc, supervisor = _client(seen={JOINED}, alive=True)
+    polls = []
+    wait = lc._run_ended.wait
+
+    def poll(timeout=None):
+        polls.append(timeout)
+        if len(polls) == 3:
+            lc.end_client_run()
+        return wait(0)
+    lc._run_ended.wait = poll
+
+    assert lc.wait_until_client_done(poll_interval=0.5, exit_grace=0) is None
+    assert polls == [0.5, 0.5, 0.5]
+    assert supervisor.stopped
+
+
+def test_the_end_reported_shortly_after_the_superlink_went_away_still_counts():
+    """The SuperLink's container may stop before the platform's message reaches the clinic."""
     lc, supervisor = _client(seen={JOINED, LOST}, alive=False)
+    graces = []
 
-    assert lc.wait_until_client_done(poll_interval=0, exit_grace=0) is None
+    def wait(timeout=None):
+        graces.append(timeout)
+        lc._run_ended.set()
+        return True
+    lc._run_ended.wait = wait
+
+    assert lc.wait_until_client_done(poll_interval=0, exit_grace=0, run_ended_grace=30) is None
+    assert graces == [30]
 
 
-def test_a_supernode_that_crashed_after_joining_failed():
-    lc, supervisor = _client(seen={JOINED, CRASHED}, alive=False,
-                             output=f"{CRASHED}: ValueError: boom")
+@pytest.mark.parametrize("marker", [GAVE_UP, LOST])
+def test_a_supernode_that_lost_the_superlink_without_the_end_of_the_run_failed(marker):
+    lc, supervisor = _client(seen={JOINED, marker}, alive=False)
 
-    error = lc.wait_until_client_done(poll_interval=0, exit_grace=0)
+    supervisor.output = "Starting Flower SuperNode"
 
-    assert error.endswith(f"{CRASHED}: ValueError: boom")
+    error = lc.wait_until_client_done(poll_interval=0, exit_grace=0, run_ended_grace=0)
+
+    assert error == ("flower-supernode lost the connection to the platform's SuperLink before the "
+                     "run ended")
 
 
-def test_a_supernode_that_gave_up_but_hangs_is_stopped_and_finished_its_run():
+def test_a_supernode_that_lost_the_superlink_but_hangs_is_stopped():
     """Flower 1.44: after "Giving up reconnection" the process stays alive on a non-daemon
-    thread - we end it, and that still counts as the end of the run, not as a stop()."""
+    thread."""
     lc, supervisor = _client(seen={JOINED, GAVE_UP}, alive=True)
 
-    assert lc.wait_until_client_done(poll_interval=0, exit_grace=0) is None
+    assert lc.wait_until_client_done(poll_interval=0, exit_grace=0, run_ended_grace=0)
     assert supervisor.stopped
     assert lc.stopped is False
 
 
-def test_a_supernode_that_gave_up_gets_the_grace_period_to_exit_by_itself(monkeypatch):
-    lc, supervisor = _client(seen={JOINED, GAVE_UP}, alive=True)
-    sleeps = []
+def test_a_supernode_that_crashed_after_joining_failed_without_waiting_for_the_end():
+    lc, supervisor = _client(seen={JOINED, CRASHED}, alive=False,
+                             output=f"{CRASHED}: ValueError: boom")
 
-    def sleep(seconds):
-        sleeps.append(seconds)
-        supervisor.alive = False  # exits by itself during the grace period
-    monkeypatch.setattr(lifecycle_module.time, "sleep", sleep)
+    error = lc.wait_until_client_done(poll_interval=0, exit_grace=0, run_ended_grace=3600)
 
-    assert lc.wait_until_client_done(poll_interval=0.5, exit_grace=60) is None
-    assert sleeps == [0.5]
-    assert not supervisor.stopped
+    assert error == f"flower-supernode crashed: {CRASHED}: ValueError: boom"
 
 
-def test_a_running_supernode_is_waited_for_until_it_gives_up(monkeypatch):
-    lc, supervisor = _client(seen={JOINED}, alive=True)
-    polls = []
-
-    def sleep(seconds):
-        polls.append(seconds)
-        if len(polls) == 3:
-            supervisor.seen.add(GAVE_UP)
-    monkeypatch.setattr(lifecycle_module.time, "sleep", sleep)
-
-    assert lc.wait_until_client_done(poll_interval=0.5, exit_grace=0) is None
-    assert len(polls) == 3
-    assert supervisor.stopped
-
-
-def test_a_supernode_that_never_joined_the_superlink_failed():
+def test_a_supernode_that_never_joined_the_superlink_failed_without_waiting_for_the_end():
     lc, supervisor = _client(seen={GAVE_UP}, alive=True, output="Exit Code: 305")
 
-    error = lc.wait_until_client_done(poll_interval=0, exit_grace=0)
+    error = lc.wait_until_client_done(poll_interval=0, exit_grace=0, run_ended_grace=3600)
 
-    assert error == "flower-supernode exited with code 1 without finishing a run: Exit Code: 305"
-
-
-def test_a_supernode_that_crashed_while_joined_failed():
-    lc, supervisor = _client(seen={JOINED}, alive=False)
-
-    error = lc.wait_until_client_done(poll_interval=0, exit_grace=0)
-
-    assert error.startswith("flower-supernode exited with code 1")
-    assert not supervisor.stopped
+    assert error == ("flower-supernode exited with code 1 without joining the platform's "
+                     "SuperLink: Exit Code: 305")
 
 
 def test_a_supernode_stopped_from_outside_ends_the_wait():
     lc, supervisor = _client(seen={JOINED}, alive=True)
     lc.stop()
 
-    lc.wait_until_client_done(poll_interval=0, exit_grace=0)
-
+    assert lc.wait_until_client_done(poll_interval=0, exit_grace=0, run_ended_grace=0)
     assert lc.stopped is True
 
 

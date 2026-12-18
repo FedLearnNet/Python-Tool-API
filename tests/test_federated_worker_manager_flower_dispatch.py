@@ -55,7 +55,11 @@ class _FakeFlowerRunLifecycle:
         self.register_error = None
         self.saved_model = None
         self.client_error = None
+        self.run_ended = False
         _FakeFlowerRunLifecycle.instances.append(self)
+
+    def end_client_run(self):
+        self.run_ended = True
 
     def wait_until_client_done(self):
         return self.client_error
@@ -169,7 +173,7 @@ def test_an_aggregator_run_with_incomplete_certificates_fails_without_starting()
 
     assert ws_client.statuses() == ["STARTED", "ERROR"]
     assert "Incomplete Flower certificates" in ws_client.messages[-1].message.error
-    assert _FakeFlowerRunLifecycle.instances[0].aggregator_kwargs == {}
+    assert _FakeFlowerRunLifecycle.instances == []
 
 
 def test_an_aggregator_run_with_mismatched_certificates_fails_without_starting():
@@ -239,6 +243,42 @@ def test_a_client_whose_supernode_fails_reports_error(monkeypatch):
     finish = ws_client.messages[-1].message
     assert finish.status == "ERROR"
     assert finish.error == "flower-supernode exited with code 1"
+
+
+def test_the_platforms_end_of_the_run_reaches_the_running_supernode():
+    ws_client = _RecordingWsClient()
+    manager = make_manager(ws_client)
+    manager._flower_client = lifecycle = _FakeFlowerRunLifecycle(FlowerApp())
+
+    manager.update(BaseSocketMessage(type=WebsocketMessageTypes.FLOWER_RUN_ENDED, message={},
+                                     runType=RunType.FEDERATED_RUN))
+
+    assert lifecycle.run_ended
+
+
+def test_the_end_of_a_run_without_a_running_supernode_is_ignored():
+    manager = make_manager()
+
+    manager.update(BaseSocketMessage(type=WebsocketMessageTypes.FLOWER_RUN_ENDED, message={},
+                                     runType=RunType.FEDERATED_RUN))
+
+    assert manager._flower_client is None
+
+
+def test_a_client_run_is_reachable_for_the_end_of_the_run_only_while_it_runs(monkeypatch):
+    manager = make_manager()
+    seen = []
+
+    class Recording(_FakeFlowerRunLifecycle):
+        def wait_until_client_done(self):
+            seen.append(manager._flower_client)
+            return None
+    monkeypatch.setattr(federated_worker_manager, "FlowerRunLifecycle", Recording)
+
+    manager._start_federated_run_flower(client_run_dto(), RunType.FEDERATED_RUN)
+
+    assert seen == [_FakeFlowerRunLifecycle.instances[0]]
+    assert manager._flower_client is None
 
 
 def test_a_finished_flower_run_is_no_longer_an_active_run():
@@ -373,7 +413,7 @@ def test_a_tls_client_that_is_never_registered_fails_without_starting_its_supern
 
     manager._start_federated_run_flower(tls_client_run_dto(), RunType.FEDERATED_RUN)
 
-    assert _FakeFlowerRunLifecycle.instances[0].client_calls == []
+    assert _FakeFlowerRunLifecycle.instances == []
     assert ws_client.statuses() == ["STARTED", "ERROR"]
     assert "not registered" in ws_client.messages[-1].message.error
 
