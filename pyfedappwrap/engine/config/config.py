@@ -169,6 +169,6 @@ class LocalAppConfig:
 
 @dataclass
 class FederatedAppDTO(LocalAppInfo):
-    # Optional only so it can follow LocalAppInfo's now-defaulted communicationEngine field in
-    # dataclass field order; every real call site still always provides it.
+    # Optional only because it follows the defaulted communicationEngine field; every caller
+    # provides it.
     appConfig: Optional[FederatedAppConfigDTO] = None

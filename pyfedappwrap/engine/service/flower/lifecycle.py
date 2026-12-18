@@ -85,7 +85,6 @@ class FlowerRunLifecycle:
         self._registered_keys: set[str] = set()
         self._register_lock = threading.Lock()
         self._saved_model_path: Optional[Path] = None
-        self._stopped = False
         # Client only: set when the platform reports that its aggregator finished the run.
         self._run_ended = threading.Event()
 
@@ -93,7 +92,6 @@ class FlowerRunLifecycle:
             self,
             *,
             port: int = DEFAULT_SUPERLINK_PORT,
-            enable_supernode_auth: Optional[bool] = None,
             ssl_certfile: Optional[Path] = None,
             ssl_keyfile: Optional[Path] = None,
             ssl_ca_certfile: Optional[Path] = None,
@@ -110,40 +108,32 @@ class FlowerRunLifecycle:
         then gives its path.
 
         Runs `--insecure` unless all three of `ssl_certfile`/`ssl_keyfile`/`ssl_ca_certfile` are
-        given. `enable_supernode_auth` defaults to "on exactly when TLS is": with it, only
-        SuperNodes registered through `register_supernode` may connect (Task 5). It can't be on
-        without TLS - Flower refuses to start ("the flag requires encrypted TLS
-        communications", exit code 104, confirmed by actually starting a SuperLink with both)."""
+        given. With TLS, only SuperNodes registered through `register_supernode` may connect;
+        Flower supports SuperNode authentication only with TLS."""
         tls_enabled = bool(ssl_certfile and ssl_keyfile and ssl_ca_certfile)
-        if enable_supernode_auth is None:
-            enable_supernode_auth = tls_enabled
         if tls_enabled:
             args = ["--ssl-certfile", str(ssl_certfile), "--ssl-keyfile", str(ssl_keyfile),
                     "--ssl-ca-certfile", str(ssl_ca_certfile),
-                    "--host", "0.0.0.0", "--port", str(port)]
+                    "--host", "0.0.0.0", "--port", str(port), "--enable-supernode-auth"]
         else:
             args = ["--insecure", "--host", "0.0.0.0", "--port", str(port)]
-        if enable_supernode_auth:
-            args.append("--enable-supernode-auth")
         # The app's dependencies are in the image; installing them at run time needs internet.
         args.append("--disable-runtime-dependency-installation")
         model_dir = Path(system_settings.model_dir).resolve()
         model_dir.mkdir(parents=True, exist_ok=True)
         self._saved_model_path = None
-        # The ServerApp runs in a process the SuperLink spawns, so it inherits both: MODEL_DIR to
-        # save against explicitly, and the working directory for a bare relative file name (which
-        # otherwise lands wherever the engine happened to start - Flower_Integration_Plan.md).
+        # The ServerApp runs in a process the SuperLink spawns and inherits both: MODEL_DIR, and
+        # the working directory for a model saved under a bare relative file name.
         self._supervisor = FlowerProcessSupervisor(
             "flower-superlink", args, cwd=model_dir, extra_env={"MODEL_DIR": str(model_dir)})
         started_at = time.time()
         self._supervisor.start()
         try:
-            # `flwr run` right after the start fails with "Connection to the SuperLink is
-            # unavailable" - it doesn't wait for the SuperLink itself (seen with real 1.43).
+            # `flwr run` doesn't wait for the SuperLink to accept connections.
             self._wait_until_listening(port)
             federation = ensure_local_federation(
                 port, ca_certfile=ssl_ca_certfile if tls_enabled else None)
-            self._supernode_auth = enable_supernode_auth
+            self._supernode_auth = tls_enabled
             self._federation = federation
             console_print(CONSOLE_SOURCE, f"SuperLink listening on port {port} ("
                           + ("TLS, SuperNode authentication on" if tls_enabled else "insecure")
@@ -282,10 +272,9 @@ class FlowerRunLifecycle:
             superlink_address: str,
             root_certificates: Optional[Path] = None,
             auth_private_key: Optional[Path] = None,
-            node_config: Optional[dict[str, str]] = None,
     ) -> None:
         """Starts the SuperNode and leaves it running; does not block. `wait_until_client_done()`
-        waits for the end of the run, `stop()` ends it early."""
+        waits for the end of the run."""
         args = ["--superlink", superlink_address,
                 "--max-wait-time", str(SUPERNODE_RECONNECT_TIMEOUT_SECONDS)]
         if root_certificates is not None:
@@ -294,9 +283,6 @@ class FlowerRunLifecycle:
             args.append("--insecure")
         if auth_private_key is not None:
             args += ["--auth-supernode-private-key", str(auth_private_key)]
-        if node_config:
-            pairs = " ".join(f'{key}="{value}"' for key, value in node_config.items())
-            args += ["--node-config", pairs]
         self._supervisor = FlowerProcessSupervisor(
             "flower-supernode", args, launcher=SUPERNODE_LAUNCHER,
             watch_for=(SUPERNODE_JOINED_MARKER, *SUPERNODE_ENDED_MARKERS))
@@ -352,16 +338,3 @@ class FlowerRunLifecycle:
         reason = ("crashed" if crashed
                   else f"exited with code {exit_code} without joining the platform's SuperLink")
         return f"flower-supernode {reason}" + (f": {output}" if output else "")
-
-    @property
-    def stopped(self) -> bool:
-        """True once `stop()` was called - the SuperNode's exit then is no result of its own."""
-        return self._stopped
-
-    def is_alive(self) -> bool:
-        return self._supervisor is not None and self._supervisor.is_alive()
-
-    def stop(self) -> None:
-        self._stopped = True
-        if self._supervisor is not None:
-            self._supervisor.stop()

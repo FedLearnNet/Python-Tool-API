@@ -137,10 +137,6 @@ class FlowerProcessSupervisor:
         with self._lock:
             return self._process is not None and self._process.poll() is None
 
-    def exit_code(self) -> Optional[int]:
-        with self._lock:
-            return None if self._process is None else self._process.poll()
-
     def check_alive(self) -> None:
         """Raises FlowerProcessError if the process was started and has since exited."""
         with self._lock:

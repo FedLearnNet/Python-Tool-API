@@ -51,9 +51,8 @@ def main() -> None:
     sys.argv[0] = "flower-supernode"
     try:
         flower_supernode()
-        # Its main loop only ends once it can't reach the SuperLink any more: Flower 1.44 logs
-        # the connection error ("[Errno 111] Connection refused") and returns (seen with real
-        # Flower after "Giving up reconnection"). Per-message ClientApp failures don't end it.
+        # Its main loop only returns once it can't reach the SuperLink any more ("Giving up
+        # reconnection"). Per-message ClientApp failures don't end it.
         print(f"{LOST_SUPERLINK_MARKER}: its main loop ended", flush=True)
         code = LOST_SUPERLINK_EXIT_CODE
     except SystemExit:

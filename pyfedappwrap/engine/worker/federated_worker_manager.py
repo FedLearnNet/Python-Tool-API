@@ -126,8 +126,6 @@ class FederatedWorkerManager(Observer):
                 logging.info("Federated run %s already running, ignoring duplicate", run_dto.id)
                 return
 
-        # Same message, same entry point either way - just a different method per engine:
-        # an if/else on the communication engine, not a separate message type
         if run_dto.communication_engine == "FLOWER":
             target, args = self._start_federated_run_flower, (run_dto, run_type, upload_client)
         else:
@@ -339,25 +337,18 @@ class FederatedWorkerManager(Observer):
         run_id = run_dto.id
         cfg = run_dto.config
         if not cfg or not cfg.superlink_address:
-            return ("No SuperLink address provisioned for this Flower client (see "
-                    "FederatedRunConfigDTO.superlink_address)")
-        root_certificates = None
+            return "No SuperLink address provisioned for this Flower client"
+        root_certificates = auth_private_key = None
         if cfg.ca_certificate:
             root_certificates = flower_certs.write_ca_certificate(
                 Path(f"/tmp/fedrun/{run_id}/certs"), cfg.ca_certificate)
-        elif cfg.superlink_root_certificates_path:
-            root_certificates = Path(cfg.superlink_root_certificates_path)
-        elif not insecure_allowed:
-            return ("No CA certificate for the platform's SuperLink: a training's SuperNode only "
-                    "connects with TLS")
-        auth_private_key = (Path(cfg.supernode_auth_private_key_path)
-                            if cfg.supernode_auth_private_key_path else None)
-        if root_certificates is not None and auth_private_key is None:
-            # With TLS the platform's SuperLink only admits registered SuperNodes
-            # (--enable-supernode-auth); without it (a local run) there's nothing to do.
+            # With TLS the platform's SuperLink only admits registered SuperNodes.
             auth_private_key, error = self._register_supernode(run_id)
             if auth_private_key is None:
                 return error
+        elif not insecure_allowed:
+            return ("No CA certificate for the platform's SuperLink: a training's SuperNode only "
+                    "connects with TLS")
         lifecycle = FlowerRunLifecycle(self.available_flower_app)
         with self._lock:
             self._flower_client = lifecycle
@@ -409,8 +400,7 @@ class FederatedWorkerManager(Observer):
         if model_path is None:
             return None
         if upload_client is None:
-            logging.warning("No upload client, not uploading the Flower model %s", model_path)
-            return None
+            return f"No upload client to upload the model {model_path.name} with"
         try:
             upload_client.upload_model_file(
                 run_id=run_id, name=model_path.name, file_path=str(model_path))
@@ -509,6 +499,11 @@ class FederatedWorkerManager(Observer):
         except FlowerCliError as exc:
             answer = FlowerSupernodeRegisteredDTO(request_id=request.request_id, success=False,
                                                   error=str(exc))
+        # Anything else must still be answered: the clinic waits for the answer until it times out.
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            logging.exception("Registering SuperNode key %s failed", request.request_id)
+            answer = FlowerSupernodeRegisteredDTO(request_id=request.request_id, success=False,
+                                                  error=f"{type(exc).__name__}: {exc}")
         self.ws_client.send(SendFlowerSupernodeRegisteredDTO(message=answer))
 
     def _start_federated_run_flnet(self, run_dto: FederatedTestRunCreateDTO, run_type: Any, upload_client=None) -> None:

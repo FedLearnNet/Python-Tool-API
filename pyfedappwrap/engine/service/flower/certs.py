@@ -1,35 +1,25 @@
 """The TLS material Flower needs, written to the files Flower's processes read.
 
-Two independent credentials, confirmed via `flower-federated-learning` to be unrelated
-mechanisms:
-- A CA plus a SuperLink leaf cert/key signed by it. Flower's SuperNode<->SuperLink connection is
-  one-way, server-authenticated TLS (confirmed: "This is not mTLS" in Flower's own docs) - the
-  leaf cert only needs to authenticate the SuperLink to connecting SuperNodes, there is no client
-  certificate at the TLS layer at all.
-- A SuperNode's own EC auth keypair (`--auth-supernode-private-key`), a separate,
-  application-layer signature-challenge mechanism with no CA involved.
+Two independent credentials:
+- A CA plus a SuperLink leaf cert/key signed by it. The SuperNode-SuperLink connection is
+  server-authenticated TLS only, without client certificates.
+- A SuperNode's own EC auth keypair (`--auth-supernode-private-key`), Flower's separate
+  signature-based authentication, with no CA involved.
 
-In a training, Learning APIs generates the CA and the leaf for each run when the step starts
-(Global Learning API's FlowerRunCertificates) and sends them in the run's config: the clinics get
-the CA certificate, the platform's aggregator the CA certificate, the leaf and the leaf's key. This
-package only writes them to files (`write_superlink_tls`, `write_ca_certificate`), so every run is
-TLS from the start and no CA outlives its run. `generate_run_tls` makes the same material for
-local runs and tests without Learning APIs.
+Learning APIs generates the CA and the leaf for each run (Global Learning API's
+FlowerRunCertificates) and sends them in the run's config: the clinics get the CA certificate, the
+platform's aggregator the CA certificate, the leaf and the leaf's key.
 """
 from __future__ import annotations
 
-import datetime
-import ipaddress
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
-_CERT_VALIDITY = datetime.timedelta(days=30)
 _CURVE = ec.SECP384R1()
 
 
@@ -52,55 +42,6 @@ class RunTls:
 class SupernodeKeyPair:
     public_key: str  # OpenSSH format, e.g. "ecdsa-sha2-nistp384 AAAA..."
     private_key_path: Path
-
-
-def _san(host: str) -> x509.GeneralName:
-    try:
-        return x509.IPAddress(ipaddress.ip_address(host))
-    except ValueError:
-        return x509.DNSName(host)
-
-
-def generate_run_tls(hostnames: list[str]) -> RunTls:
-    """A new CA and a SuperLink leaf signed by it whose SANs cover `hostnames` - for local runs
-    and tests. In a training Learning APIs generates this (FlowerRunCertificates)."""
-    now = datetime.datetime.now(datetime.timezone.utc)
-    ca_key = ec.generate_private_key(_CURVE)
-    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "flower-run-ca")])
-    ca_cert = (
-        x509.CertificateBuilder()
-        .subject_name(ca_name)
-        .issuer_name(ca_name)
-        .public_key(ca_key.public_key())
-        .serial_number(x509.random_serial_number())
-        .not_valid_before(now - datetime.timedelta(hours=1))
-        .not_valid_after(now + _CERT_VALIDITY)
-        .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
-        .sign(ca_key, hashes.SHA256())
-    )
-    leaf_key = ec.generate_private_key(_CURVE)
-    leaf_cert = (
-        x509.CertificateBuilder()
-        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, hostnames[0])]))
-        .issuer_name(ca_name)
-        .public_key(leaf_key.public_key())
-        .serial_number(x509.random_serial_number())
-        .not_valid_before(now - datetime.timedelta(hours=1))
-        .not_valid_after(now + _CERT_VALIDITY)
-        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
-        .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
-        .add_extension(x509.SubjectAlternativeName([_san(h) for h in hostnames]), critical=False)
-        .sign(ca_key, hashes.SHA256())
-    )
-    return RunTls(
-        ca_certificate=ca_cert.public_bytes(serialization.Encoding.PEM).decode("ascii"),
-        superlink_certificate=leaf_cert.public_bytes(serialization.Encoding.PEM).decode("ascii"),
-        superlink_private_key=leaf_key.private_bytes(
-            serialization.Encoding.PEM,
-            serialization.PrivateFormat.PKCS8,
-            serialization.NoEncryption(),
-        ).decode("ascii"),
-    )
 
 
 def write_superlink_tls(directory: Path, tls: RunTls) -> SuperlinkTlsFiles:
@@ -129,7 +70,6 @@ def write_superlink_tls(directory: Path, tls: RunTls) -> SuperlinkTlsFiles:
     leaf_key_path = directory / "server.key"
     ca_path.write_text(tls.ca_certificate, encoding="utf-8")
     leaf_cert_path.write_text(tls.superlink_certificate, encoding="utf-8")
-    # The same key format the SuperLink was started with before Learning APIs generated it.
     leaf_key_path.write_bytes(leaf_key.private_bytes(
         serialization.Encoding.PEM,
         serialization.PrivateFormat.TraditionalOpenSSL,
@@ -150,12 +90,10 @@ def write_ca_certificate(directory: Path, ca_cert_pem: str) -> Path:
 
 
 def generate_supernode_keypair(directory: Path) -> SupernodeKeyPair:
-    """A SuperNode's own EC auth keypair, independent of the CA/leaf-cert TLS material above.
-    Both halves are in OpenSSH format - confirmed against Flower 1.43's own code:
-    `flower-supernode --auth-supernode-private-key` loads it with `load_ssh_private_key`, and
-    `flwr supernode register` with `load_ssh_public_key` (a PEM key fails with "Unsupported key
-    type"), on a NIST curve. The private key is written to `directory` (mode 0600) and never
-    returned as content - only the public key, which the platform's aggregator registers, is."""
+    """A SuperNode's own EC auth keypair, in OpenSSH format on a NIST curve: the format
+    `flower-supernode --auth-supernode-private-key` and `flwr supernode register` load. The
+    private key is written to `directory` (mode 0600); only the public key, which the platform's
+    aggregator registers, is returned as content."""
     directory.mkdir(parents=True, exist_ok=True)
     private_key_path = directory / "supernode_private_key"
     key = ec.generate_private_key(_CURVE)

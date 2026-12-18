@@ -67,7 +67,6 @@ def test_stop_terminates_a_running_process():
     supervisor.stop()
 
     assert not supervisor.is_alive()
-    assert supervisor.exit_code() is not None
 
 
 def test_stop_kills_a_process_that_ignores_sigterm():
@@ -96,7 +95,7 @@ def test_a_process_that_writes_more_than_a_pipe_buffer_does_not_block():
         supervisor._process.wait(timeout=10)
     finally:
         supervisor.stop()
-    assert supervisor.exit_code() == 0
+    assert supervisor.wait() == 0
 
 
 def test_check_alive_reports_only_the_tail_of_a_long_output():

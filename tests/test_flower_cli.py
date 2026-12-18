@@ -62,16 +62,6 @@ def test_list_run_raises_when_no_run_matches(monkeypatch):
         cli.list_run("flnet-local", "42")
 
 
-def test_stop_puts_run_id_before_the_superlink_name(monkeypatch):
-    cli = FlowerCli()
-    run_call = Mock(return_value=completed(json.dumps({"success": True})))
-    monkeypatch.setattr(subprocess, "run", run_call)
-
-    cli.stop("flnet-local", "42")
-
-    assert run_call.call_args.args[0] == ["flwr", "stop", "42", "flnet-local", "--format", "json"]
-
-
 def test_raises_on_non_json_output(monkeypatch):
     cli = FlowerCli()
     monkeypatch.setattr(subprocess, "run", Mock(return_value=completed("not json")))
@@ -118,7 +108,7 @@ def test_status_is_successful(status, expected):
 
 
 def test_supernode_register_returns_the_node_id_flower_assigned(monkeypatch):
-    """Output shape confirmed against a real Flower 1.43 SuperLink with --enable-supernode-auth."""
+    """Output shape of a SuperLink with --enable-supernode-auth."""
     cli = FlowerCli()
     run_call = Mock(return_value=completed(json.dumps({"success": True, "node-id": 17376333687335559091})))
     monkeypatch.setattr(subprocess, "run", run_call)

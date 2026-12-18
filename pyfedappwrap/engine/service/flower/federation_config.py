@@ -1,21 +1,10 @@
-"""Ensures a `[superlink.<name>]` entry exists in Flower's own Configuration file
+"""Ensures a `[superlink.<name>]` entry exists in Flower's configuration file
 (`$FLWR_HOME/config.toml`, default `~/.flwr/config.toml`) so `flwr run`/`flwr list` have a named
-SuperLink connection to target.
+SuperLink connection to target: the aggregator's own SuperLink at `127.0.0.1:<port>`. Other
+sections of the file are left alone.
 
-Confirmed empirically (read in full, then verified by actually running `flwr config list` and
-inspecting the file Flower itself generated) that this - not `pyproject.toml`'s older
-`[tool.flwr.federations.<name>]` - is where connection details live on the actually-installed
-latest Flower release. Only ever writes our own fixed-name entry, pointed at the aggregator's
-own embedded SuperLink (`127.0.0.1:<port>`) - never touches any other section a developer or
-`flwr` itself may have written.
-
-Loopback is NOT automatically exempt from TLS: a SuperLink's Control/Runtime/Fleet APIs all
-share one port and one TLS configuration (confirmed empirically by starting a real
-`flower-superlink` with `--ssl-certfile`/`--ssl-keyfile`/`--ssl-ca-certfile` and observing that
-`flwr run`/`flwr list` against it over loopback with `insecure = true` fails with "Connection to
-the SuperLink is unavailable", while the identical call with `root-certificates` set to the same
-CA succeeds) - this corrects an earlier, untested assumption in this module. Once the SuperLink
-this federation entry targets runs with TLS enabled, `ca_certfile` must be passed here too.
+The SuperLink serves all its APIs on one port with one TLS configuration, so even over loopback
+`flwr` needs the CA certificate once the SuperLink runs with TLS.
 """
 from __future__ import annotations
 
@@ -32,12 +21,10 @@ _SECTION_RE = re.compile(
 
 
 def flwr_home() -> Path:
-    """Mirrors Flower's own resolution order: $FLWR_HOME, then $XDG_DATA_HOME/.flwr, else
-    ~/.flwr."""
+    """$FLWR_HOME, else ~/.flwr: where `flwr` looks for its configuration (the tool images don't
+    set XDG_DATA_HOME, which Flower would use before ~)."""
     if os.environ.get("FLWR_HOME"):
         return Path(os.environ["FLWR_HOME"])
-    if os.environ.get("XDG_DATA_HOME"):
-        return Path(os.environ["XDG_DATA_HOME"]) / ".flwr"
     return Path.home() / ".flwr"
 
 
@@ -48,8 +35,7 @@ def config_toml_path() -> Path:
 def ensure_local_federation(port: int, *, name: str = FEDERATION_NAME,
                              ca_certfile: Optional[Path] = None) -> str:
     """Idempotently points `[superlink.<name>]` at 127.0.0.1:<port>. Returns `name`. Pass
-    `ca_certfile` when the SuperLink at that port is running with TLS enabled - see the module
-    docstring for why loopback still needs this."""
+    `ca_certfile` when the SuperLink at that port runs with TLS."""
     path = config_toml_path()
     if ca_certfile is not None:
         connection = f"root-certificates = \"{ca_certfile}\""

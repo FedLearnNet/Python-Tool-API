@@ -8,20 +8,14 @@ from pyfedappwrap.engine.service.flower import federation_config as fc
 @pytest.fixture
 def flwr_home(tmp_path, monkeypatch):
     monkeypatch.setenv("FLWR_HOME", str(tmp_path / ".flwr"))
-    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
     return tmp_path / ".flwr"
 
 
-def test_flwr_home_resolution_order(tmp_path, monkeypatch):
-    monkeypatch.delenv("FLWR_HOME", raising=False)
-    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
-    assert fc.flwr_home() == tmp_path / "xdg" / ".flwr"
-
+def test_flwr_home_is_flwr_home_else_the_home_directory(tmp_path, monkeypatch):
     monkeypatch.setenv("FLWR_HOME", str(tmp_path / "explicit"))
     assert fc.flwr_home() == tmp_path / "explicit"
 
     monkeypatch.delenv("FLWR_HOME", raising=False)
-    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
     assert fc.flwr_home() == fc.Path.home() / ".flwr"
 
 

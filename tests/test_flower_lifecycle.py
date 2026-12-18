@@ -89,8 +89,7 @@ def fake_federation_config(monkeypatch):
 
 
 def test_run_as_aggregator_starts_superlink_insecure_without_supernode_auth_by_default():
-    """--enable-supernode-auth requires TLS, so it stays off without it - confirmed Flower
-    itself refuses to start (exit code 104) with --insecure and --enable-supernode-auth set."""
+    """Flower supports --enable-supernode-auth only with TLS."""
     lc = FlowerRunLifecycle(FlowerApp(app_dir="flower_app"), cli=Mock())
     lc.cli.run.return_value = "123"
     lc.cli.list_run.return_value = {"status": "finished:completed"}
@@ -129,8 +128,7 @@ def test_run_as_aggregator_uses_tls_flags_when_all_three_cert_paths_are_given(fa
         "--enable-supernode-auth",
         "--disable-runtime-dependency-installation",
     ]
-    # The loopback flwr run/list control calls need root-certificates too once TLS is enabled -
-    # confirmed empirically (see federation_config.py's module docstring).
+    # flwr's loopback calls need the CA too once the SuperLink runs with TLS.
     assert fake_federation_config == [Path("/certs/ca.crt")]
 
 
@@ -145,16 +143,6 @@ def test_run_as_aggregator_falls_back_to_insecure_when_only_some_cert_paths_are_
     assert FakeSupervisor.instances[0].args == ["--insecure", "--host", "0.0.0.0", "--port", default_port,
                                                 "--disable-runtime-dependency-installation"]
     assert fake_federation_config == [None]
-
-
-def test_run_as_aggregator_can_enable_supernode_auth_once_tls_is_available():
-    lc = FlowerRunLifecycle(FlowerApp(), cli=Mock())
-    lc.cli.run.return_value = "1"
-    lc.cli.list_run.return_value = {"status": "finished:completed"}
-
-    lc.run_as_aggregator(enable_supernode_auth=True)
-
-    assert "--enable-supernode-auth" in FakeSupervisor.instances[0].args
 
 
 def test_run_as_aggregator_calls_report_running_once_the_superlink_is_up():
@@ -275,14 +263,13 @@ def test_start_as_client_uses_insecure_when_no_root_certificates_given():
     assert supervisor.started
 
 
-def test_start_as_client_with_tls_auth_and_node_config():
+def test_start_as_client_with_tls_and_auth():
     lc = FlowerRunLifecycle(FlowerApp())
 
     lc.start_as_client(
         superlink_address="superlink.example:9092",
         root_certificates=Path("/certs/ca.crt"),
         auth_private_key=Path("/keys/supernode.key"),
-        node_config={"partition-id": "0", "num-partitions": "2"},
     )
 
     supervisor = FakeSupervisor.instances[0]
@@ -290,19 +277,7 @@ def test_start_as_client_with_tls_auth_and_node_config():
         "--superlink", "superlink.example:9092", "--max-wait-time", "120",
         "--root-certificates", "/certs/ca.crt",
         "--auth-supernode-private-key", "/keys/supernode.key",
-        "--node-config", 'partition-id="0" num-partitions="2"',
     ]
-
-
-def test_is_alive_reflects_the_supervised_process():
-    lc = FlowerRunLifecycle(FlowerApp())
-    assert lc.is_alive() is False
-
-    lc.start_as_client(superlink_address="x:1")
-    assert lc.is_alive() is True
-
-    lc.stop()
-    assert lc.is_alive() is False
 
 
 def _running_aggregator(cli, *, tls=True):
@@ -383,7 +358,7 @@ def test_register_supernode_after_the_run_ended_raises():
         lc.register_supernode("ecdsa-sha2-nistp384 AAAA")
 
 
-# --- Model-save confirmation (#11 Task 6) ---
+# --- Model-save confirmation ---
 
 def _completing_run(lc, *, saves=None):
     """Makes the fake run complete; `saves` writes files into the model dir while it "runs"."""
@@ -612,7 +587,6 @@ def test_a_supernode_that_lost_the_superlink_but_hangs_is_stopped():
 
     assert lc.wait_until_client_done(poll_interval=0, exit_grace=0, run_ended_grace=0)
     assert supervisor.stopped
-    assert lc.stopped is False
 
 
 def test_a_supernode_that_crashed_after_joining_failed_without_waiting_for_the_end():
@@ -631,24 +605,6 @@ def test_a_supernode_that_never_joined_the_superlink_failed_without_waiting_for_
 
     assert error == ("flower-supernode exited with code 1 without joining the platform's "
                      "SuperLink: Exit Code: 305")
-
-
-def test_a_supernode_stopped_from_outside_ends_the_wait():
-    lc, supervisor = _client(seen={JOINED}, alive=True)
-    lc.stop()
-
-    assert lc.wait_until_client_done(poll_interval=0, exit_grace=0, run_ended_grace=0)
-    assert lc.stopped is True
-
-
-def test_stop_marks_the_lifecycle_stopped():
-    lc = FlowerRunLifecycle(FlowerApp())
-    lc.start_as_client(superlink_address="x:1")
-    assert lc.stopped is False
-
-    lc.stop()
-
-    assert lc.stopped is True
 
 
 # --- Console log ---

@@ -1,5 +1,5 @@
-"""The START_FEDERATED_RUN dispatch split Julian approved: same message, same entry point,
-routed to _start_federated_run_flower vs _start_federated_run_flnet by communicationEngine."""
+"""START_FEDERATED_RUN is routed to _start_federated_run_flower or _start_federated_run_flnet by
+communicationEngine; the Flower path end to end with a fake lifecycle."""
 import time
 from unittest.mock import Mock
 from typing import Any
@@ -13,6 +13,7 @@ from pyfedappwrap.engine.service.socket.messages.federated import FederatedTestR
 from pyfedappwrap.engine.worker import federated_worker_manager
 from pyfedappwrap.engine.worker.federated_worker_manager import FederatedWorkerManager
 from pyfedappwrap.learning.federated.flower_app import FlowerApp
+from tests.flower_tls import generate_run_tls
 
 
 class _RecordingWsClient:
@@ -120,8 +121,7 @@ def client_run_dto(**overrides):
 
 
 def _run_tls_config():
-    from pyfedappwrap.engine.service.flower import certs
-    tls = certs.generate_run_tls(["platform.example", "127.0.0.1"])
+    tls = generate_run_tls(["platform.example", "127.0.0.1"])
     return tls, {"caCertificate": tls.ca_certificate,
                  "superlinkCertificate": tls.superlink_certificate,
                  "superlinkPrivateKey": tls.superlink_private_key}
@@ -490,12 +490,28 @@ def test_the_aggregator_answers_failure_while_no_superlink_is_running():
     assert answer.error
 
 
+def test_the_aggregator_answers_failure_when_registering_fails_unexpectedly():
+    ws_client = _RecordingWsClient()
+    manager = make_manager(ws_client)
+    aggregator = _FakeFlowerRunLifecycle(FlowerApp())
+    aggregator.register_error = OSError("disk full")
+    manager._flower_aggregator = aggregator
+
+    manager.update(_event(WebsocketMessageTypes.FLOWER_SUPERNODE_KEY, {
+        "requestId": "r1", "publicKey": "ecdsa-sha2-nistp384 AAAA"}))
+
+    _wait_for(lambda: ws_client.of_type(WebsocketMessageTypes.FLOWER_SUPERNODE_REGISTERED))
+    [answer] = ws_client.of_type(WebsocketMessageTypes.FLOWER_SUPERNODE_REGISTERED)
+    assert answer.success is False
+    assert answer.error == "OSError: disk full"
+
+
 def _event(message_type, message):
     return BaseSocketMessage.model_validate({
         "type": message_type.value, "runType": "FEDERATED_RUN", "message": message})
 
 
-# --- Uploading the aggregator's model (#11 Task 6) ---
+# --- Uploading the aggregator's model ---
 
 class _RecordingUploadClient:
     def __init__(self, error=None):
@@ -539,6 +555,18 @@ def test_a_failed_model_upload_fails_the_aggregator_run(monkeypatch, tmp_path):
     finish = manager.ws_client.messages[-1].message
     assert finish.status == "ERROR"
     assert "final_model.npz" in finish.error and "refused" in finish.error
+
+
+def test_a_saved_model_without_an_upload_client_fails_the_aggregator_run(monkeypatch, tmp_path):
+    model = tmp_path / "final_model.npz"
+    monkeypatch.setattr(federated_worker_manager, "FlowerRunLifecycle", _aggregator_saving(model))
+    manager = make_manager()
+
+    manager._start_federated_run_flower(aggregator_run_dto(), RunType.FEDERATED_TEST_RUN)
+
+    finish = manager.ws_client.messages[-1].message
+    assert finish.status == "ERROR"
+    assert "final_model.npz" in finish.error
 
 
 def test_an_aggregator_run_without_a_saved_model_uploads_nothing():
