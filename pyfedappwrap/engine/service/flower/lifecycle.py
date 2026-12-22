@@ -20,7 +20,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from pyfedappwrap.engine.config.system_config import system_settings
 from pyfedappwrap.engine.service.flower.cli import (
@@ -97,6 +97,7 @@ class FlowerRunLifecycle:
             ssl_ca_certfile: Optional[Path] = None,
             poll_interval: float = DEFAULT_POLL_INTERVAL_SECONDS,
             report_running: Optional[callable] = None,
+            on_result: Optional[Callable[[bool, Optional[str]], None]] = None,
     ) -> tuple[bool, Optional[str]]:
         """Starts the SuperLink, submits the run, polls until Flower reports it finished.
         Returns (success, error_message). Blocks the calling thread until the run is done or the
@@ -109,7 +110,11 @@ class FlowerRunLifecycle:
 
         Runs `--insecure` unless all three of `ssl_certfile`/`ssl_keyfile`/`ssl_ca_certfile` are
         given. With TLS, only SuperNodes registered through `register_supernode` may connect;
-        Flower supports SuperNode authentication only with TLS."""
+        Flower supports SuperNode authentication only with TLS.
+
+        `on_result(success, error)` runs before the SuperLink stops: the clinics' SuperNodes stay
+        connected until the platform ends their run, which it only does once this aggregator
+        reported its end, so the model upload and that report belong in it."""
         tls_enabled = bool(ssl_certfile and ssl_keyfile and ssl_ca_certfile)
         if tls_enabled:
             args = ["--ssl-certfile", str(ssl_certfile), "--ssl-keyfile", str(ssl_keyfile),
@@ -129,35 +134,52 @@ class FlowerRunLifecycle:
         started_at = time.time()
         self._supervisor.start()
         try:
-            # `flwr run` doesn't wait for the SuperLink to accept connections.
-            self._wait_until_listening(port)
-            federation = ensure_local_federation(
-                port, ca_certfile=ssl_ca_certfile if tls_enabled else None)
-            self._supernode_auth = tls_enabled
-            self._federation = federation
-            console_print(CONSOLE_SOURCE, f"SuperLink listening on port {port} ("
-                          + ("TLS, SuperNode authentication on" if tls_enabled else "insecure")
-                          + ")")
-            if report_running:
-                report_running()
-            flower_run_id = self.cli.run(self.flower_app.app_dir, federation)
-            logging.info("Flower run %s submitted on federation %s", flower_run_id, federation)
-            console_print(CONSOLE_SOURCE, f"Flower run {flower_run_id} submitted "
-                                          f"({self.flower_app.app_dir})")
-
-            status_dict = self._poll_until_finished(federation, flower_run_id, poll_interval)
-            self._print_server_app_log(federation, flower_run_id)
-            if not status_is_successful(status_dict.get("status")):
-                return False, status_dict.get("status-details") or status_dict.get("status")
-            result = self._confirm_model_saved(model_dir, started_at)
-            console_print(CONSOLE_SOURCE, f"Model saved: {self._saved_model_path}" if result[0]
-                          else f"No model: {result[1]}")
+            try:
+                status_dict = self._serve_run(port, ssl_ca_certfile if tls_enabled else None,
+                                              poll_interval, report_running)
+                result = self._result_of(status_dict, model_dir, started_at)
+            except (FlowerProcessError, FlowerCliError) as exc:
+                result = False, str(exc)
+            if on_result is not None:
+                on_result(*result)
             return result
-        except (FlowerProcessError, FlowerCliError) as exc:
-            return False, str(exc)
         finally:
             self._federation = None
             self._supervisor.stop()
+
+    def _serve_run(self, port: int, ca_certfile: Optional[Path], poll_interval: float,
+                   report_running: Optional[callable]) -> dict:
+        """Submits the run to the started SuperLink (TLS exactly when `ca_certfile` is given) and
+        waits until it is finished. Its last status."""
+        tls_enabled = ca_certfile is not None
+        # `flwr run` doesn't wait for the SuperLink to accept connections.
+        self._wait_until_listening(port)
+        federation = ensure_local_federation(port, ca_certfile=ca_certfile)
+        self._supernode_auth = tls_enabled
+        self._federation = federation
+        console_print(CONSOLE_SOURCE, f"SuperLink listening on port {port} ("
+                      + ("TLS, SuperNode authentication on" if tls_enabled else "insecure")
+                      + ")")
+        if report_running:
+            report_running()
+        flower_run_id = self.cli.run(self.flower_app.app_dir, federation)
+        logging.info("Flower run %s submitted on federation %s", flower_run_id, federation)
+        console_print(CONSOLE_SOURCE, f"Flower run {flower_run_id} submitted "
+                                      f"({self.flower_app.app_dir})")
+
+        status_dict = self._poll_until_finished(federation, flower_run_id, poll_interval)
+        self._print_server_app_log(federation, flower_run_id)
+        return status_dict
+
+    def _result_of(self, status_dict: dict, model_dir: Path,
+                   started_at: float) -> tuple[bool, Optional[str]]:
+        """The finished run's result as `run_as_aggregator` returns it."""
+        if not status_is_successful(status_dict.get("status")):
+            return False, status_dict.get("status-details") or status_dict.get("status")
+        result = self._confirm_model_saved(model_dir, started_at)
+        console_print(CONSOLE_SOURCE, f"Model saved: {self._saved_model_path}" if result[0]
+                      else f"No model: {result[1]}")
+        return result
 
     def _poll_until_finished(self, federation: str, flower_run_id: str,
                              poll_interval: float) -> dict:

@@ -48,6 +48,25 @@ SUPERNODE_REGISTRATION_RETRY_SECONDS = 10.0
 SUPERNODE_REGISTRATION_TIMEOUT_SECONDS = 600.0
 
 
+class _FlowerRunReport:
+    """Reports a Flower run's progress to the platform; its end only once, since the aggregator
+    reports it while its SuperLink still runs and stopping the SuperLink could fail afterwards."""
+
+    def __init__(self, reporter: FederatedStatusReporter):
+        self._reporter = reporter
+        self._finished = threading.Event()
+
+    def running(self) -> None:
+        """The run is under way."""
+        self._reporter.update_run(status="RUNNING")
+
+    def finish(self, error: Optional[str]) -> None:
+        """The run ended: with `error`, or successfully when it is None."""
+        if not self._finished.is_set():
+            self._finished.set()
+            self._reporter.finish_run(status="ERROR" if error else "FINISHED", error=error)
+
+
 class FederatedWorkerManager(Observer):
     """Observes the WebSocket client for federated run start events."""
 
@@ -286,49 +305,54 @@ class FederatedWorkerManager(Observer):
         reporter.update_run(status="STARTED", current_round=0)
         # Without TLS there is no SuperNode authentication either: only a test run may go without.
         insecure_allowed = self._is_test_run(run_type)
+        report = _FlowerRunReport(reporter)
         try:
             if self.available_flower_app is None:
-                error = "No Flower app registered"
+                report.finish("No Flower app registered")
             elif len(run_dto.participants) != 1:
-                error = ("A Flower run expects exactly one participant per container, got "
-                         f"{len(run_dto.participants)}")
+                report.finish("A Flower run expects exactly one participant per container, got "
+                              f"{len(run_dto.participants)}")
             elif run_dto.participants[0].role == FederatedParticipantType.AGGREGATOR.value:
-                error = self._run_flower_aggregator(
-                    run_dto, reporter, upload_client or self.upload_client, insecure_allowed)
+                self._run_flower_aggregator(
+                    run_dto, report, upload_client or self.upload_client, insecure_allowed)
             else:
-                error = self._run_flower_client(run_dto, reporter, insecure_allowed)
-            reporter.finish_run(status="ERROR" if error else "FINISHED", error=error)
+                report.finish(self._run_flower_client(run_dto, reporter, insecure_allowed))
         except Exception as exc:
             logging.exception("Flower run %s crashed: %s", run_id, exc)
-            reporter.finish_run(status="ERROR", error=f"{type(exc).__name__}: {exc}")
+            report.finish(f"{type(exc).__name__}: {exc}")
         finally:
             with self._lock:
                 self._active_runs.pop(run_id, None)
 
     def _run_flower_aggregator(self, run_dto: FederatedTestRunCreateDTO,
-                               reporter: FederatedStatusReporter, upload_client,
-                               insecure_allowed: bool) -> Optional[str]:
-        """Runs the SuperLink until the Flower run is over and uploads its model. The error, or
-        None on success."""
+                               report: "_FlowerRunReport", upload_client,
+                               insecure_allowed: bool) -> None:
+        """Runs the SuperLink until the Flower run is over, uploads its model and reports the end
+        before the SuperLink stops: the clinics' SuperNodes stay connected until the platform,
+        having recorded that end, ends their run."""
         tls_files, error = self._superlink_tls_files(run_dto, insecure_allowed)
         if error:
-            return error
+            report.finish(error)
+            return
         lifecycle = FlowerRunLifecycle(self.available_flower_app)
+
+        def on_result(success: bool, run_error: Optional[str]) -> None:
+            report.finish(self._upload_flower_model(lifecycle, upload_client, run_dto.id)
+                          if success else run_error)
+
         with self._lock:
             self._flower_aggregator = lifecycle
         try:
-            success, error = lifecycle.run_as_aggregator(
+            lifecycle.run_as_aggregator(
                 ssl_certfile=tls_files.leaf_cert_path if tls_files else None,
                 ssl_keyfile=tls_files.leaf_key_path if tls_files else None,
                 ssl_ca_certfile=tls_files.ca_cert_path if tls_files else None,
-                report_running=lambda: reporter.update_run(status="RUNNING"),
+                report_running=report.running,
+                on_result=on_result,
             )
         finally:
             with self._lock:
                 self._flower_aggregator = None
-        if not success:
-            return error
-        return self._upload_flower_model(lifecycle, upload_client, run_dto.id)
 
     def _run_flower_client(self, run_dto: FederatedTestRunCreateDTO,
                            reporter: FederatedStatusReporter,

@@ -641,3 +641,46 @@ def test_a_server_app_log_that_cant_be_fetched_does_not_change_the_result(capsys
 
     assert lc.run_as_aggregator(poll_interval=0.0) == (True, None)
     assert "[ServerApp] log not available: no such run" in capsys.readouterr().out
+
+
+# --- The SuperLink outlives the run's result ---
+
+def test_run_as_aggregator_hands_the_result_over_while_the_superlink_still_runs(monkeypatch):
+    monkeypatch.setattr(lifecycle_module.time, "sleep", Mock())
+    lc = FlowerRunLifecycle(FlowerApp(), cli=Mock())
+    lc.cli.run.return_value = "1"
+    lc.cli.list_run.return_value = {"status": "finished:completed"}
+    seen = []
+
+    def on_result(success, error):
+        seen.append((success, error, FakeSupervisor.instances[-1].stopped))
+
+    assert lc.run_as_aggregator(on_result=on_result) == (True, None)
+    assert seen == [(True, None, False)]
+    assert FakeSupervisor.instances[-1].stopped
+
+
+def test_run_as_aggregator_hands_a_failed_result_over_too(monkeypatch):
+    monkeypatch.setattr(lifecycle_module.time, "sleep", Mock())
+    lc = FlowerRunLifecycle(FlowerApp(), cli=Mock())
+    lc.cli.run.return_value = "1"
+    lc.cli.list_run.return_value = {"status": "finished:failed", "status-details": "boom"}
+    seen = []
+
+    lc.run_as_aggregator(on_result=lambda success, error: seen.append((success, error)))
+
+    assert seen == [(False, "boom")]
+
+
+def test_run_as_aggregator_stops_the_superlink_when_on_result_fails(monkeypatch):
+    monkeypatch.setattr(lifecycle_module.time, "sleep", Mock())
+    lc = FlowerRunLifecycle(FlowerApp(), cli=Mock())
+    lc.cli.run.return_value = "1"
+    lc.cli.list_run.return_value = {"status": "finished:completed"}
+
+    def on_result(success, error):
+        raise RuntimeError("platform gone")
+
+    with pytest.raises(RuntimeError):
+        lc.run_as_aggregator(on_result=on_result)
+    assert FakeSupervisor.instances[-1].stopped

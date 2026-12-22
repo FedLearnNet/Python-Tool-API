@@ -68,11 +68,14 @@ class _FakeFlowerRunLifecycle:
     def saved_model_path(self):
         return self.saved_model
 
-    def run_as_aggregator(self, *, report_running=None, **kwargs):
+    def run_as_aggregator(self, *, report_running=None, on_result=None, **kwargs):
         self.aggregator_kwargs = kwargs
         if report_running:
             report_running()
             self.report_running_was_called = True
+        if on_result:
+            on_result(*self.aggregator_result)
+        self.superlink_stopped = True
         return self.aggregator_result
 
     def start_as_client(self, **kwargs):
@@ -592,3 +595,28 @@ def test_a_flower_start_message_hands_the_execution_upload_client_to_the_flower_
         thread.join(timeout=5)
 
     assert started == [scoped]
+
+
+def test_the_aggregator_reports_its_end_once_and_before_the_superlink_stops(monkeypatch, tmp_path):
+    model = tmp_path / "final_model.npz"
+    monkeypatch.setattr(federated_worker_manager, "FlowerRunLifecycle", _aggregator_saving(model))
+    manager = make_manager()
+    statuses_when_uploading = []
+
+    class _UploadClient(_RecordingUploadClient):
+        def upload_model_file(self, **kwargs):
+            statuses_when_uploading.append(list(manager.ws_client.statuses()))
+            super().upload_model_file(**kwargs)
+
+    sent = manager.ws_client.send
+
+    def send(message):
+        if getattr(message.message, "status", None) == "FINISHED":
+            assert not getattr(_FakeFlowerRunLifecycle.instances[-1], "superlink_stopped", False)
+        sent(message)
+
+    manager.ws_client.send = send
+    manager._start_federated_run_flower(aggregator_run_dto(), RunType.FEDERATED_TEST_RUN, _UploadClient())
+
+    assert "FINISHED" not in statuses_when_uploading[0]
+    assert manager.ws_client.statuses().count("FINISHED") == 1
