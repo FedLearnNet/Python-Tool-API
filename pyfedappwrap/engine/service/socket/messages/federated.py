@@ -33,6 +33,16 @@ class FederatedRunConfigDTO(BaseModel):
     order_client_ids: Annotated[Optional[List[str]], Field(default=None, alias="orderClientIds")]
     max_num_clients: Annotated[Optional[int], Field(default=None, alias="maxNumClients")]
 
+    # Flower only: the platform's SuperLink address (host:port) for a clinic's SuperNode.
+    superlink_address: Annotated[Optional[str], Field(default=None, alias="superlinkAddress")]
+    # Flower only: the run's CA certificate (PEM), for every participant. Missing in test runs.
+    ca_certificate: Annotated[Optional[str], Field(default=None, alias="caCertificate")]
+    # Flower, platform aggregator only: the SuperLink's certificate and its private key (PEM).
+    superlink_certificate: Annotated[
+        Optional[str], Field(default=None, alias="superlinkCertificate")]
+    superlink_private_key: Annotated[
+        Optional[str], Field(default=None, alias="superlinkPrivateKey", repr=False)]
+
 class FederatedParticipantConfigDTO(BaseModel):
     """Participant as sent in the create payload and returned by the backend."""
     model_config = ConfigDict(populate_by_name=True, extra="allow")
@@ -62,6 +72,8 @@ class FederatedTestRunCreateDTO(BaseModel):
     config: Optional[FederatedRunConfigDTO] = None
     output_data: Annotated[Optional[dict[str, Any]], Field(default=None, alias="outputData")]
     participants: List[FederatedParticipantConfigDTO] = []
+    # "FL_NET" (default, also for senders without the field) or "FLOWER".
+    communication_engine: Annotated[str, Field(default="FL_NET", alias="communicationEngine")]
 
 
 class FederatedParticipantUpdateDTO(BaseModel):
@@ -86,6 +98,35 @@ class FederatedRoundMessageCreateDTO(BaseModel):
     to_participant: Annotated[Optional[str], Field(default=None, alias="toParticipant")]
     communication_id: Annotated[Optional[str], Field(default=None, alias="communicationId")]
     payload_preview: Annotated[Optional[str], Field(default=None, alias="payloadPreview")]
+
+
+class FlowerSupernodeKeyDTO(BaseModel):
+    """A clinic SuperNode's OpenSSH EC public key, on its way to the platform's aggregator."""
+    model_config = ConfigDict(populate_by_name=True, extra="allow")
+
+    request_id: Annotated[str, Field(alias="requestId")]
+    public_key: Annotated[str, Field(alias="publicKey")]
+    # Set by global (the clinic's participant id) so `flwr supernode list` shows who is who.
+    name: Optional[str] = None
+
+
+class FlowerSupernodeRegisteredDTO(BaseModel):
+    """The aggregator's answer to a FlowerSupernodeKeyDTO, on its way back to the clinic."""
+    model_config = ConfigDict(populate_by_name=True, extra="allow")
+
+    request_id: Annotated[str, Field(alias="requestId")]
+    success: bool
+    error: Optional[str] = None
+
+
+class SendFlowerSupernodeKeyDTO(BaseSocketMessage[FlowerSupernodeKeyDTO]):
+    type: WebsocketMessageTypes = Field(default=WebsocketMessageTypes.FLOWER_SUPERNODE_KEY)
+    run_type: RunType = Field(default=RunType.FEDERATED_RUN, alias="runType")
+
+
+class SendFlowerSupernodeRegisteredDTO(BaseSocketMessage[FlowerSupernodeRegisteredDTO]):
+    type: WebsocketMessageTypes = Field(default=WebsocketMessageTypes.FLOWER_SUPERNODE_REGISTERED)
+    run_type: RunType = Field(default=RunType.FEDERATED_RUN, alias="runType")
 
 
 class SendFederatedUpdateRunDTO(BaseSocketMessage[FederatedTestRunCreateDTO]):
