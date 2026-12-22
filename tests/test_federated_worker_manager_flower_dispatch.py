@@ -259,13 +259,36 @@ def test_the_platforms_end_of_the_run_reaches_the_running_supernode():
     assert lifecycle.run_ended
 
 
-def test_the_end_of_a_run_without_a_running_supernode_is_ignored():
-    manager = make_manager()
+def test_the_end_of_a_run_before_the_supernode_started_is_remembered():
+    ws_client = _RecordingWsClient()
+    manager = make_manager(ws_client)
 
     manager.update(BaseSocketMessage(type=WebsocketMessageTypes.FLOWER_RUN_ENDED, message={},
                                      runType=RunType.FEDERATED_RUN))
+    manager._start_federated_run_flower(client_run_dto(), RunType.FEDERATED_TEST_RUN)
 
-    assert manager._flower_client is None
+    # The run is over: the SuperNode doesn't start, and the clinic finished its part.
+    assert all(not lc.client_calls for lc in _FakeFlowerRunLifecycle.instances)
+    assert ws_client.statuses() == ["STARTED", "FINISHED"]
+
+
+def test_the_end_of_a_run_during_the_registration_stops_it_and_finishes(fast_registration):
+    ws_client = _RecordingWsClient()
+    manager = make_manager(ws_client)
+    sent = ws_client.send
+
+    def send(message):
+        sent(message)
+        if message.type == WebsocketMessageTypes.FLOWER_SUPERNODE_KEY:
+            manager.update(BaseSocketMessage(type=WebsocketMessageTypes.FLOWER_RUN_ENDED,
+                                             message={}, runType=RunType.FEDERATED_RUN))
+
+    ws_client.send = send
+    manager._start_federated_run_flower(tls_client_run_dto(), RunType.FEDERATED_RUN)
+
+    assert len(ws_client.of_type(WebsocketMessageTypes.FLOWER_SUPERNODE_KEY)) == 1
+    assert _FakeFlowerRunLifecycle.instances == []
+    assert ws_client.statuses() == ["STARTED", "FINISHED"]
 
 
 def test_a_client_run_is_reachable_for_the_end_of_the_run_only_while_it_runs(monkeypatch):

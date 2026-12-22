@@ -84,6 +84,9 @@ class FederatedWorkerManager(Observer):
         # the platform's FLOWER_RUN_ENDED ends, and its registration requests in flight.
         self._flower_aggregator: Optional[FlowerRunLifecycle] = None
         self._flower_client: Optional[FlowerRunLifecycle] = None
+        # Clinic container: FLOWER_RUN_ENDED arrived, possibly before the SuperNode started (the
+        # strategy needed fewer nodes, or the registration was still going on).
+        self._flower_run_ended = threading.Event()
         self._pending_registrations: dict[str, tuple[threading.Event, list]] = {}
         self._lock = threading.Lock()
         self._serializer = FLNetSerializer()
@@ -368,6 +371,9 @@ class FederatedWorkerManager(Observer):
                 Path(f"/tmp/fedrun/{run_id}/certs"), cfg.ca_certificate)
             # With TLS the platform's SuperLink only admits registered SuperNodes.
             auth_private_key, error = self._register_supernode(run_id)
+            if self._flower_run_ended.is_set():
+                logging.info("Flower run %s ended before this SuperNode started", run_id)
+                return None
             if auth_private_key is None:
                 return error
         elif not insecure_allowed:
@@ -375,6 +381,11 @@ class FederatedWorkerManager(Observer):
                     "connects with TLS")
         lifecycle = FlowerRunLifecycle(self.available_flower_app)
         with self._lock:
+            # Checked under the lock `_on_flower_run_ended` sets it under: an end that arrives
+            # later finds the lifecycle and ends it.
+            if self._flower_run_ended.is_set():
+                logging.info("Flower run %s ended before this SuperNode started", run_id)
+                return None
             self._flower_client = lifecycle
         try:
             lifecycle.start_as_client(
@@ -447,7 +458,7 @@ class FederatedWorkerManager(Observer):
         deadline = time.monotonic() + SUPERNODE_REGISTRATION_TIMEOUT_SECONDS
         last_error = "the platform's aggregator did not answer"
         try:
-            while time.monotonic() < deadline:
+            while time.monotonic() < deadline and not self._flower_run_ended.is_set():
                 self.ws_client.send(SendFlowerSupernodeKeyDTO(message=FlowerSupernodeKeyDTO(
                     request_id=request_id, public_key=keypair.public_key)))
                 if not answered.wait(SUPERNODE_REGISTRATION_RETRY_SECONDS):
@@ -476,11 +487,13 @@ class FederatedWorkerManager(Observer):
                       f"{SUPERNODE_REGISTRATION_TIMEOUT_SECONDS:.0f}s: {last_error}")
 
     def _on_flower_run_ended(self, _message: Any) -> None:
-        """Clinic: the platform's aggregator finished the run this container's SuperNode is in."""
+        """Clinic: the platform's aggregator finished the run this container's SuperNode is in.
+        Remembered when the SuperNode hasn't started yet: it then doesn't start at all."""
         with self._lock:
+            self._flower_run_ended.set()
             lifecycle = self._flower_client
         if lifecycle is None:
-            logging.info("Ignoring the end of a Flower run, no SuperNode runs in this container")
+            logging.info("The Flower run ended before this container's SuperNode started")
             return
         lifecycle.end_client_run()
 
